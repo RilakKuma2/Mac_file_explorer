@@ -37,8 +37,35 @@ enum FileTransferError: LocalizedError {
         case .destinationInsideSource:
             return L10n.text("A folder can’t be copied or moved into itself or one of its subfolders.")
         case .folderReplacementWouldDiscardContents:
-            return L10n.text("A folder can’t replace another folder because destination-only items would be removed.")
+            return L10n.text("An existing folder cannot be replaced safely.")
         }
+    }
+}
+
+struct TransferConflicts {
+    var existing: [String: FileEntryRevision] = [:]
+    var hasDirectory = false
+    var hasRepeatedName = false
+    var allowsReplacement: Bool { !hasDirectory && !hasRepeatedName }
+
+    init(sources: [URL], destination: URL) {
+        let sensitive = (try? destination.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+            .volumeSupportsCaseSensitiveNames) == true
+        var reserved = Set<String>()
+        for source in sources {
+            let name = source.lastPathComponent
+            let key = sensitive ? name : name.folding(options: .caseInsensitive, locale: nil)
+            if !reserved.insert(key).inserted { hasRepeatedName = true }
+            let target = destination.appendingPathComponent(name)
+            guard target.standardizedFileURL != source.standardizedFileURL,
+                  let identity = FileEntryRevision(at: target) else { continue }
+            existing[target.path] = identity
+            if Self.isDirectory(target) { hasDirectory = true }
+        }
+    }
+
+    static func isDirectory(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
     }
 }
 
@@ -58,6 +85,8 @@ struct FileTransferSnapshot {
 }
 
 struct FileTransferResult {
+    let moveIdentities: [URL: FileEntryIdentity]
+    let creationHistory: CreatedItemsHistoryState?
     let createdURLs: [URL]
     let completedMoves: [(source: URL, destination: URL)]
     let remainingSources: [URL]
@@ -65,8 +94,12 @@ struct FileTransferResult {
     init(
         createdURLs: [URL],
         completedMoves: [(source: URL, destination: URL)],
+        moveIdentities: [URL: FileEntryIdentity] = [:],
+        creationHistory: CreatedItemsHistoryState? = nil,
         remainingSources: [URL] = []
     ) {
+        self.moveIdentities = moveIdentities
+        self.creationHistory = creationHistory
         self.createdURLs = createdURLs
         self.completedMoves = completedMoves
         self.remainingSources = remainingSources
@@ -89,6 +122,10 @@ final class FileTransferTask {
     let progress = Progress(totalUnitCount: 1)
 
     private let manager: FileManager
+    private let approvedReplacements: [String: FileEntryRevision]?
+    private let sameVolume: (URL, URL) -> Bool
+    // Only accessed synchronously on the copyfile worker.
+    private var copyError: NSError?
     private let stateLock = NSCondition()
     private var hasStarted = false
     private var isPaused = false
@@ -106,13 +143,17 @@ final class FileTransferTask {
         sources: [URL],
         destinationDirectory: URL,
         conflictPolicy: FileConflictPolicy = .keepBoth,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        approvedReplacements: [String: FileEntryRevision]? = nil,
+        sameVolume: @escaping (URL, URL) -> Bool = FileTransferTask.isOnSameVolume
     ) {
         self.kind = kind
         self.sources = sources
         self.destinationDirectory = destinationDirectory
         self.conflictPolicy = conflictPolicy
         self.manager = fileManager
+        self.sameVolume = sameVolume
+        self.approvedReplacements = approvedReplacements
         progress.isCancellable = true
         progress.isPausable = true
     }
@@ -173,25 +214,21 @@ final class FileTransferTask {
                 throw FileTransferError.destinationInsideSource
             }
         }
-        // Replacing a directory by moving the existing destination aside and then
-        // deleting that backup discards every destination-only item. A correct
-        // folder merge also needs a per-child rollback journal; the current result
-        // model cannot represent that safely. Reject every folder/folder replace
-        // before processing any source so a batch cannot be left half-completed.
+        var replacements: [String: FileEntryRevision] = [:]
         if conflictPolicy == .replace {
-            for source in sources where isDirectory(source) {
-                let destination = destinationDirectory.appendingPathComponent(source.lastPathComponent)
-                let sourceAndDestinationMatch = source.standardizedFileURL == destination.standardizedFileURL
-                if !sourceAndDestinationMatch, isDirectory(destination) {
-                    throw FileTransferError.folderReplacementWouldDiscardContents
-                }
+            let conflicts = TransferConflicts(sources: sources, destination: destinationDirectory)
+            guard !conflicts.hasDirectory else { throw FileTransferError.folderReplacementWouldDiscardContents }
+            guard !conflicts.hasRepeatedName,
+                  approvedReplacements == nil || approvedReplacements == conflicts.existing else {
+                throw FileSystemServiceError.nameConflict
             }
+            replacements = conflicts.existing
         }
         // A move on the same volume is an atomic rename. Recursively calculating a
         // directory's size first can take much longer than the move itself, so cache
         // that decision and skip the unnecessary traversal for those items.
         let usesAtomicMove = sources.map {
-            kind == .move && isOnSameVolume($0, destinationDirectory)
+            kind == .move && sameVolume($0, destinationDirectory)
         }
         let sourceSizes = try sources.enumerated().map { index, source in
             usesAtomicMove[index] ? 1 : try byteCount(of: source)
@@ -199,7 +236,20 @@ final class FileTransferTask {
         let total = max(1, sourceSizes.reduce(0, +))
         setPrepared(totalBytes: total)
 
+        // Each batch targets one directory. Remember the next suffix without
+        // trusting the filesystem to remain unchanged between two copies.
+        struct NumberingKey: Hashable {
+            let name: String
+            let preservesExtension: Bool
+        }
+        var nextNumbers: [NumberingKey: Int] = [:]
         var results: [URL] = []
+        var moveIdentities: [URL: FileEntryIdentity] = [:]
+        var snapshots: [URL: CreationSnapshot] = [:]
+        func history() -> CreatedItemsHistoryState? {
+            guard !results.isEmpty, snapshots.count == results.count else { return nil }
+            return CreatedItemsHistoryState(urls: results, recorded: snapshots)
+        }
         var completedMoves: [(source: URL, destination: URL)] = []
         var remainingSources: [URL] = []
         var processedSourceCount = 0
@@ -222,10 +272,12 @@ final class FileTransferTask {
                 let sourceAndDestinationMatch = source.standardizedFileURL == requestedDestination.standardizedFileURL
                 let destination: URL
                 if conflictPolicy == .keepBoth || sourceAndDestinationMatch {
+                    let key = NumberingKey(name: source.lastPathComponent, preservesExtension: !isDirectory(source))
                     destination = FileSystemService.shared.uniqueDestination(
-                        named: source.lastPathComponent,
+                        named: key.name,
                         in: destinationDirectory,
-                        preservingExtension: !isDirectory(source)
+                        preservingExtension: key.preservesExtension,
+                        nextNumber: &nextNumbers[key, default: 2]
                     )
                 } else {
                     destination = requestedDestination
@@ -238,48 +290,79 @@ final class FileTransferTask {
                     continue
                 }
 
-                var backupURL: URL?
+                var backupRecord: (url: URL, revision: FileEntryRevision)?
                 if conflictPolicy == .replace, FileSystemService.entryExists(at: destination) {
+                    guard let expected = replacements[destination.path],
+                          FileEntryRevision(at: destination) == expected,
+                          !TransferConflicts.isDirectory(destination) else {
+                        throw FileSystemServiceError.nameConflict
+                    }
                     let backup = FileSystemService.shared.uniqueDestination(
                         named: ".mac-explorer-replaced-\(UUID().uuidString)",
                         in: destinationDirectory,
                         preservingExtension: false
                     )
                     try manager.moveItem(at: destination, to: backup)
-                    backupURL = backup
+                    guard let backedUp = FileEntryRevision(at: backup), expected.matchesAfterRename(backedUp),
+                          !TransferConflicts.isDirectory(backup) else {
+                        do { try manager.moveItem(at: backup, to: destination) }
+                        catch { throw FileRecoveryError(underlyingError: error, preservedURLs: [backup]) }
+                        throw FileSystemServiceError.nameConflict
+                    }
+                    backupRecord = (backup, backedUp)
                 }
 
-                var copyCompleted = false
                 do {
                     if usesAtomicMove[index] {
                         try manager.moveItem(at: source, to: destination)
                     } else {
-                        try copyPreservingMetadata(from: source, to: destination)
-                        copyCompleted = true
-                        if kind == .move { try manager.removeItem(at: source) }
+                        // Publish only a finished copy. Cleanup must never remove an
+                        // unrelated entry that appeared at the requested final name.
+                        let staging = destinationDirectory.appendingPathComponent(
+                            ".mac-explorer-copy-" + UUID().uuidString, isDirectory: true)
+                        try manager.createDirectory(at: staging, withIntermediateDirectories: false)
+                        defer { try? manager.removeItem(at: staging) }
+                        let output = staging.appendingPathComponent("item")
+                        let original = kind == .move
+                            ? try CreationSnapshot(at: source, checkpoint: waitUntilRunnable) : nil
+                        try copyPreservingMetadata(from: source, to: output)
+                        try waitUntilRunnable()
+                        let copied = kind == .copy && conflictPolicy != .replace
+                            ? try CreationSnapshot(at: output, checkpoint: waitUntilRunnable) : nil
+                        if let original, try CreationSnapshot(at: source, checkpoint: waitUntilRunnable) != original {
+                            throw FileSystemServiceError.nameConflict
+                        }
+                        try waitUntilRunnable()
+                        try manager.moveItem(at: output, to: destination)
+                        // Only published entries belong to the undo history of a partial transfer.
+                        if let copied { snapshots[destination] = copied }
+                        if let original {
+                            try retireSource(source, expected: original, published: destination)
+                        }
                     }
-                    if let backupURL { try? manager.removeItem(at: backupURL) }
                 } catch {
-                    let failure = error as NSError
-                    let destinationAlreadyExists = (failure.domain == NSPOSIXErrorDomain && failure.code == Int(EEXIST))
-                        || (failure.domain == NSCocoaErrorDomain && failure.code == CocoaError.fileWriteFileExists.rawValue)
-                    // A failed atomic rename creates no output. EEXIST means
-                    // another writer owns the destination; never remove it.
-                    // Also retain a finished cross-volume copy if source cleanup
-                    // fails, since the source may have been only partly removed.
-                    if !usesAtomicMove[index], !copyCompleted, !destinationAlreadyExists,
-                       FileSystemService.entryExists(at: destination) {
-                        try? manager.removeItem(at: destination)
-                    }
-                    if let backupURL, !FileSystemService.entryExists(at: destination) {
-                        try? manager.moveItem(at: backupURL, to: destination)
+                    let failure = error
+                    if let backupURL = backupRecord?.url {
+                        do { try manager.moveItem(at: backupURL, to: destination) }
+                        catch {
+                            let preserved = (failure as? FileRecoveryError)?.preservedURLs ?? []
+                            throw FileRecoveryError(underlyingError: failure, preservedURLs: preserved + [backupURL])
+                        }
                     }
                     throw error
                 }
 
+                if let backup = backupRecord {
+                    guard FileEntryRevision(at: backup.url) == backup.revision else {
+                        throw FileRecoveryError(underlyingError: FileSystemServiceError.nameConflict,
+                                                preservedURLs: [backup.url, destination])
+                    }
+                    try manager.removeItem(at: backup.url)
+                }
                 finishSource(expectedBytes: expectedBytes)
                 results.append(destination)
                 if kind == .move {
+                    moveIdentities[destination] = FileEntryIdentity(at: destination)
                     completedMoves.append((source: source, destination: destination))
                 }
                 processedSourceCount = index + 1
@@ -289,6 +372,8 @@ final class FileTransferTask {
             let partialResult = FileTransferResult(
                 createdURLs: results,
                 completedMoves: completedMoves,
+                moveIdentities: moveIdentities,
+                creationHistory: history(),
                 remainingSources: remainingSources
             )
             guard !results.isEmpty || !completedMoves.isEmpty else { throw error }
@@ -297,8 +382,40 @@ final class FileTransferTask {
         return FileTransferResult(
             createdURLs: results,
             completedMoves: completedMoves,
+            moveIdentities: moveIdentities,
+            creationHistory: history(),
             remainingSources: remainingSources
         )
+    }
+
+    /// A writer may have saved over the source while the destination was
+    /// being published. Claim the entry on its own volume, then verify the
+    /// claimed version. Never recursively delete through the public name.
+    private func retireSource(_ source: URL, expected: CreationSnapshot, published: URL) throws {
+        let claimed = source.deletingLastPathComponent()
+            .appendingPathComponent(".mac-explorer-move-" + UUID().uuidString, isDirectory: source.hasDirectoryPath)
+        try manager.moveItem(at: source, to: claimed)
+        do {
+            guard try CreationSnapshot(at: claimed, checkpoint: waitUntilRunnable) == expected else {
+                throw FileSystemServiceError.nameConflict
+            }
+            try manager.removeItem(at: claimed)
+        } catch {
+            let failure = error
+            do { try manager.moveItem(at: claimed, to: source) }
+            catch {
+                throw FileRecoveryError(underlyingError: failure, preservedURLs: [claimed, published])
+            }
+            // The complete copy may be the only surviving version after a
+            // partially failed removal. Never roll it back by deleting it.
+            throw FileRecoveryError(underlyingError: failure, preservedURLs: [source, published])
+        }
+    }
+
+    fileprivate func recordCopyError(_ code: Int32, source: UnsafePointer<CChar>?) {
+        guard copyError == nil else { return }
+        let info = source.map { [NSFilePathErrorKey: String(cString: $0)] }
+        copyError = NSError(domain: NSPOSIXErrorDomain, code: Int(code == 0 ? EIO : code), userInfo: info)
     }
 
     fileprivate func reportCopyProgress(state: copyfile_state_t?, sourcePath: String?) -> Int32 {
@@ -335,12 +452,14 @@ final class FileTransferTask {
 
         var flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL | COPYFILE_NOFOLLOW)
         if isDirectory(source) { flags |= copyfile_flags_t(COPYFILE_RECURSIVE) }
+        copyError = nil
         errno = 0
         let result = source.path.withCString { sourcePath in
             destination.path.withCString { destinationPath in
                 copyfile(sourcePath, destinationPath, state, flags)
             }
         }
+        if let copyError { throw copyError }
         guard result == 0 else {
             if progress.isCancelled || errno == ECANCELED { throw FileTransferError.cancelled }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -354,21 +473,23 @@ final class FileTransferTask {
         if values.isSymbolicLink == true { return 1 }
         if values.isDirectory != true { return max(1, Int64(values.fileSize ?? 0)) }
 
+        var enumerationError: Error?
         guard let enumerator = manager.enumerator(
             at: source,
             includingPropertiesForKeys: Array(keys),
             options: [],
-            errorHandler: { _, _ in true }
-        ) else { return 1 }
+            errorHandler: { _, error in enumerationError = error; return false }
+        ) else { throw CocoaError(.fileReadUnknown) }
 
         var total: Int64 = 0
         for case let url as URL in enumerator {
             try waitUntilRunnable()
-            let childValues = try? url.resourceValues(forKeys: keys)
-            if childValues?.isRegularFile == true {
-                total += Int64(childValues?.fileSize ?? 0)
+            let childValues = try url.resourceValues(forKeys: keys)
+            if childValues.isRegularFile == true {
+                total += Int64(childValues.fileSize ?? 0)
             }
         }
+        if let enumerationError { throw enumerationError }
         return max(1, total)
     }
 
@@ -376,7 +497,7 @@ final class FileTransferTask {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
     }
 
-    private func isOnSameVolume(_ source: URL, _ destination: URL) -> Bool {
+    static func isOnSameVolume(_ source: URL, _ destination: URL) -> Bool {
         let sourceIdentifier = try? source.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
         let destinationIdentifier = try? destination.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
         guard let sourceIdentifier, let destinationIdentifier else { return false }
@@ -427,6 +548,11 @@ final class FileTransferTask {
 private let fileTransferCopyCallback: copyfile_callback_t = { what, stage, state, source, _, context in
     guard let context else { return Int32(COPYFILE_CONTINUE) }
     let task = Unmanaged<FileTransferTask>.fromOpaque(context).takeUnretainedValue()
+    // CONTINUE on ERR makes recursive copyfile silently skip unreadable children.
+    if stage == COPYFILE_ERR {
+        if !task.progress.isCancelled { task.recordCopyError(errno, source: source) }
+        return Int32(COPYFILE_QUIT)
+    }
     if what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS {
         return task.reportCopyProgress(
             state: state,
@@ -636,6 +762,10 @@ final class FileOperationProgressWindowController: NSWindowController {
 final class FileOperationManager {
     static let shared = FileOperationManager()
 
+    static var hasPendingWrites: Bool {
+        shared.hasActiveOperations || ArchiveOperationManager.shared.hasActiveOperations
+    }
+
     private var activeControllers: [UUID: FileOperationProgressWindowController] = [:]
     private var pendingMutations = 0
     var hasActiveOperations: Bool { !activeControllers.isEmpty || pendingMutations > 0 }
@@ -665,6 +795,7 @@ final class FileOperationManager {
         sources: [URL],
         destination: URL,
         conflictPolicy: FileConflictPolicy = .keepBoth,
+        approvedReplacements: [String: FileEntryRevision]? = nil,
         parentWindow: NSWindow?,
         completion: @escaping (Result<FileTransferResult, Error>) -> Void
     ) {
@@ -673,7 +804,8 @@ final class FileOperationManager {
             kind: kind,
             sources: sources,
             destinationDirectory: destination,
-            conflictPolicy: conflictPolicy
+            conflictPolicy: conflictPolicy,
+            approvedReplacements: approvedReplacements
         )
         let controller = FileOperationProgressWindowController(task: task, parentWindow: parentWindow)
         activeControllers[task.id] = controller

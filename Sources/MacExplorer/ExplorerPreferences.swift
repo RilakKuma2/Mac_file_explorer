@@ -221,27 +221,35 @@ struct PinnedFolderStore {
 
     @discardableResult
     func relocate(from oldURL: URL, to newURL: URL) -> Bool {
-        let oldPath = oldURL.standardizedFileURL.path
-        let newPath = newURL.standardizedFileURL.path
-        let descendantPrefix = oldPath == "/" ? "/" : oldPath + "/"
-        var values = urls
-        var bookmarkValues = bookmarks
-        var changed = false
+        relocate([(oldURL, newURL)])
+    }
 
-        for index in values.indices {
-            let path = values[index].path
-            guard path == oldPath || path.hasPrefix(descendantPrefix) else { continue }
-            let suffix = String(path.dropFirst(oldPath.count))
-            let relocatedPath = newPath + suffix
-            values[index] = URL(fileURLWithPath: relocatedPath, isDirectory: true).standardizedFileURL
-            if let data = bookmarkValues.removeValue(forKey: path) {
-                bookmarkValues[relocatedPath] = data
+    func relocate(_ moves: [(from: URL, to: URL)]) -> Bool {
+        let original = urls
+        guard !original.isEmpty else { return false }
+        let replacements = Dictionary(moves.map {
+            ($0.from.standardizedFileURL.path, $0.to.standardizedFileURL.path)
+        }, uniquingKeysWith: { first, _ in first })
+        let existing = bookmarks
+        var updated: [String: Data] = [:]
+        var changed = false
+        let paths = original.map { url -> String in
+            var ancestor = url
+            var newPath = url.path
+            while ancestor.path != "/" {
+                if let replacement = replacements[ancestor.path] {
+                    newPath = replacement + url.path.dropFirst(ancestor.path.count)
+                    if newPath != url.path { changed = true }
+                    break
+                }
+                ancestor.deleteLastPathComponent()
             }
-            changed = true
+            updated[newPath] = existing[url.path]
+            return newPath
         }
         guard changed else { return false }
-        defaults.set(values.map(\.path), forKey: key)
-        defaults.set(bookmarkValues, forKey: bookmarkKey)
+        defaults.set(paths, forKey: key)
+        defaults.set(updated, forKey: bookmarkKey)
         return true
     }
 
@@ -395,7 +403,12 @@ enum ExplorerPreferences {
 
     @discardableResult
     static func relocatePinnedFolder(from oldURL: URL, to newURL: URL) -> Bool {
-        guard pinnedFolderStore.relocate(from: oldURL, to: newURL) else { return false }
+        relocatePinnedFolders([(oldURL, newURL)])
+    }
+
+    @discardableResult
+    static func relocatePinnedFolders(_ moves: [(from: URL, to: URL)]) -> Bool {
+        guard pinnedFolderStore.relocate(moves) else { return false }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .explorerSidebarPreferencesDidChange, object: nil)
         }

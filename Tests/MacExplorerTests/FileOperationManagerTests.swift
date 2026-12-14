@@ -4,9 +4,22 @@ import Testing
 @testable import MacExplorer
 
 private final class DestinationRaceFileManager: FileManager, @unchecked Sendable {
+    var failOnMove = 1
+
     override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        failOnMove -= 1
+        if failOnMove != 0 { return try super.moveItem(at: srcURL, to: dstURL) }
         try Data("concurrent writer".utf8).write(to: dstURL)
         throw CocoaError(.fileWriteFileExists)
+    }
+}
+
+private final class TransferInterleavingManager: FileManager, @unchecked Sendable {
+    var afterMove: ((URL, URL) throws -> Void)?
+
+    override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        try super.moveItem(at: srcURL, to: dstURL)
+        try afterMove?(srcURL, dstURL)
     }
 }
 
@@ -393,5 +406,278 @@ struct FileOperationManagerTests {
         let panel = try #require(controller.window as? NSPanel)
 
         #expect(panel.becomesKeyOnlyIfNeeded)
+    }
+
+    @Test("An unreadable child fails the whole copy and keeps move sources", arguments: [FileTransferKind.copy, .move])
+    func unreadableChild(kind: FileTransferKind) throws {
+        try withDirectories { root, destination in
+            let fm = FileManager.default
+            let tree = root.appendingPathComponent("tree", isDirectory: true)
+            try fm.createDirectory(at: tree, withIntermediateDirectories: false)
+            let denied = tree.appendingPathComponent("denied")
+            let readable = tree.appendingPathComponent("allowed")
+            try Data("keep".utf8).write(to: denied)
+            try Data("other".utf8).write(to: readable)
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: denied.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: denied.path) }
+            guard !fm.isReadableFile(atPath: denied.path) else { return }
+            let task = FileTransferTask(kind: kind, sources: [tree], destinationDirectory: destination,
+                                        sameVolume: { _, _ in false })
+            do {
+                _ = try task.run()
+                Issue.record("An incomplete tree must never count as a successful transfer")
+            } catch {
+                #expect((error as NSError).code == Int(EACCES))
+            }
+            #expect(FileSystemService.entryExists(at: denied))
+            #expect(FileSystemService.entryExists(at: readable))
+            #expect(try fm.contentsOfDirectory(atPath: destination.path).isEmpty)
+        }
+    }
+
+    @Test("Replacing cannot discard a directory or overwrite a previous batch item")
+    func replacementPreflight() throws {
+        try withDirectories { root, dest in
+            let fm = FileManager.default
+            let a = root.appendingPathComponent("report")
+            let b = root.appendingPathComponent("other/report")
+            try fm.createDirectory(at: b.deletingLastPathComponent(), withIntermediateDirectories: false)
+            for file in [a,b] { try Data("source".utf8).write(to: file) }
+            let target = dest.appendingPathComponent("report")
+            try fm.createDirectory(at: target, withIntermediateDirectories: false)
+            let child = target.appendingPathComponent("important")
+            try Data("child".utf8).write(to: child)
+            #expect(throws: FileTransferError.self) {
+                try FileTransferTask(kind: .move, sources: [a], destinationDirectory: dest, conflictPolicy: .replace).run()
+            }
+            #expect(try Data(contentsOf: child) == Data("child".utf8))
+            try fm.moveItem(at: target, to: dest.appendingPathComponent("other"))
+            try Data("previous".utf8).write(to: target)
+            #expect(throws: FileSystemServiceError.self) {
+                try FileTransferTask(kind: .move, sources: [a,b], destinationDirectory: dest, conflictPolicy: .replace).run()
+            }
+            #expect(try Data(contentsOf: target) == Data("previous".utf8))
+            #expect([a,b].allSatisfy(FileSystemService.entryExists))
+            let approval = TransferConflicts(sources: [a], destination: dest)
+            try fm.moveItem(at: target, to: dest.appendingPathComponent("old"))
+            try Data("new".utf8).write(to: target)
+            #expect(throws: FileSystemServiceError.self) {
+                try FileTransferTask(kind: .move, sources: [a], destinationDirectory: dest,
+                                     conflictPolicy: .replace, approvedReplacements: approval.existing).run()
+            }
+            #expect(try Data(contentsOf: target) == Data("new".utf8))
+            _ = try FileTransferTask(kind: .move, sources: [a], destinationDirectory: dest, conflictPolicy: .replace).run()
+            #expect(try Data(contentsOf: target) == Data("source".utf8))
+        }
+    }
+
+    @Test("A staged directory with a relative link survives transfer, undo and redo",
+          arguments: [FileTransferKind.copy, .move])
+    func stagedDirectoryHistory(kind: FileTransferKind) throws {
+        try withDirectories { root, destination in
+            let manager = FileManager.default
+            let source = root.appendingPathComponent("tree", isDirectory: true)
+            try manager.createDirectory(at: source, withIntermediateDirectories: false)
+            try Data("sample".utf8).write(to: source.appendingPathComponent("data"))
+            try manager.createSymbolicLink(atPath: source.appendingPathComponent("link").path, withDestinationPath: "data")
+            let result = try FileTransferTask(kind: kind, sources: [source], destinationDirectory: destination,
+                                              sameVolume: { _, _ in false }).run()
+            let published = try #require(result.createdURLs.first)
+            #expect(FileSystemService.entryExists(at: source) == (kind == .copy))
+            switch kind {
+            case .copy:
+                let history = try #require(result.creationHistory)
+                try history.undo()
+                #expect(!FileSystemService.entryExists(at: published))
+                try history.redo()
+            case .move:
+                let history = MovedItemsHistoryState([(published, source)], recorded: result.moveIdentities)
+                try history.apply(undo: true, using: .shared)
+                #expect(FileSystemService.entryExists(at: source))
+                try history.apply(undo: false, using: .shared)
+            }
+            let link = published.appendingPathComponent("link")
+            #expect(try manager.destinationOfSymbolicLink(atPath: link.path) == "data")
+            #expect(try Data(contentsOf: link) == Data("sample".utf8))
+            #expect(try manager.contentsOfDirectory(atPath: destination.path) == ["tree"])
+        }
+    }
+
+    @Test("Snapshots can stop inside a directory walk")
+    func cancelSnapshot() throws {
+        try withDirectories { root, _ in
+            try Data().write(to: root.appendingPathComponent("child"))
+            var visits = 0
+            #expect(throws: CancellationError.self) {
+                _ = try CreationSnapshot(at: root) {
+                    visits += 1
+                    if visits == 2 { throw CancellationError() }
+                }
+            }
+            #expect(visits == 2)
+        }
+    }
+
+    @Test("A race publishing the last copy leaves earlier copies undoable")
+    func partialCopyHistory() throws {
+        try withDirectories { root, destination in
+            let files = ["first", "last"].map { root.appendingPathComponent($0) }
+            for file in files { try Data("source".utf8).write(to: file) }
+            let manager = DestinationRaceFileManager()
+            manager.failOnMove = 2
+            let transfer = FileTransferTask(kind: .copy, sources: files, destinationDirectory: destination,
+                                            fileManager: manager)
+            do {
+                _ = try transfer.run()
+                Issue.record("Expected a conflict publishing the second item")
+            } catch let failure as FileTransferPartialFailure {
+                let history = try #require(failure.partialResult.creationHistory)
+                #expect(failure.partialResult.remainingSources == [files[1]])
+                try history.undo()
+                #expect(!FileSystemService.entryExists(at: destination.appendingPathComponent("first")))
+                #expect(try Data(contentsOf: destination.appendingPathComponent("last")) == Data("concurrent writer".utf8))
+                try history.redo()
+                #expect(try Data(contentsOf: destination.appendingPathComponent("first")) == Data("source".utf8))
+            }
+        }
+    }
+
+    @Test("A save during publication is retained on both sides of a cross-volume move",
+          arguments: [true, false])
+    func saveDuringMovePublication(atomic: Bool) throws {
+        try withDirectories { root, destination in
+            let manager = TransferInterleavingManager()
+            let source = root.appendingPathComponent("note.txt")
+            let output = destination.appendingPathComponent("note.txt")
+            try Data("first".utf8).write(to: source)
+            manager.afterMove = { _, target in
+                if target.path == output.path {
+                    try Data("latest saved".utf8).write(to: source, options: atomic ? .atomic : [])
+                }
+            }
+            let task = FileTransferTask(kind: .move, sources: [source], destinationDirectory: destination,
+                                        fileManager: manager, sameVolume: { _, _ in false })
+            #expect(throws: FileRecoveryError.self) { try task.run() }
+            #expect(try Data(contentsOf: source) == Data("latest saved".utf8))
+            #expect(try Data(contentsOf: output) == Data("first".utf8))
+            #expect(try manager.contentsOfDirectory(atPath: root.path) == ["note.txt"])
+        }
+    }
+
+    @Test("A file created after the source is claimed is never deleted")
+    func recreatedMoveSource() throws {
+        try withDirectories { root, destination in
+            let manager = TransferInterleavingManager()
+            let source = root.appendingPathComponent("note.txt")
+            try Data("first".utf8).write(to: source)
+            manager.afterMove = { old, _ in
+                if old.path == source.path { try Data("new".utf8).write(to: source, options: .withoutOverwriting) }
+            }
+            _ = try FileTransferTask(kind: .move, sources: [source], destinationDirectory: destination,
+                                     fileManager: manager, sameVolume: { _, _ in false }).run()
+            #expect(try Data(contentsOf: source) == Data("new".utf8))
+            #expect(try Data(contentsOf: destination.appendingPathComponent("note.txt")) == Data("first".utf8))
+        }
+    }
+
+    @Test("Overwriting requires the revision approved before queuing")
+    func changedReplacementRevision() throws {
+        try withDirectories { root, destination in
+            let file = root.appendingPathComponent("data")
+            let target = destination.appendingPathComponent("data")
+            try Data("incoming".utf8).write(to: file)
+            try Data("old".utf8).write(to: target)
+            let approval = TransferConflicts(sources: [file], destination: destination)
+            let identity = FileEntryIdentity(at: target)
+            try Data("new edit".utf8).write(to: target)
+            #expect(FileEntryIdentity(at: target) == identity)
+            let task = FileTransferTask(kind: .move, sources: [file], destinationDirectory: destination,
+                                        conflictPolicy: .replace, approvedReplacements: approval.existing)
+            #expect(throws: FileSystemServiceError.self) { try task.run() }
+            #expect(try Data(contentsOf: target) == Data("new edit".utf8))
+            #expect(FileSystemService.entryExists(at: file))
+        }
+    }
+
+    @Test("Late writes to a replacement backup are preserved for recovery")
+    func changedBackup() throws {
+        try withDirectories { root, destination in
+            let manager = TransferInterleavingManager()
+            let file = root.appendingPathComponent("data")
+            let target = destination.appendingPathComponent("data")
+            try Data("incoming".utf8).write(to: file)
+            try Data("old".utf8).write(to: target)
+            var backup: URL?
+            manager.afterMove = { old, new in
+                if old.path == target.path { backup = new }
+                if new.path == target.path, let backup { try Data("late edit".utf8).write(to: backup) }
+            }
+            let task = FileTransferTask(kind: .copy, sources: [file], destinationDirectory: destination,
+                                        conflictPolicy: .replace, fileManager: manager)
+            #expect(throws: FileRecoveryError.self) { try task.run() }
+            #expect(try Data(contentsOf: #require(backup)) == Data("late edit".utf8))
+            #expect(try Data(contentsOf: target) == Data("incoming".utf8))
+        }
+    }
+
+    @Test("Keep Both remembers suffixes but still checks new external entries")
+    func numberedCopyBatch() throws {
+        try withDirectories { root, destination in
+            let manager = TransferInterleavingManager()
+            let count = ProcessInfo.processInfo.environment["MAC_EXPLORER_COPY_BENCHMARK"] == nil ? 12 : 400
+            let files = try (0..<count).map { index in
+                let directory = root.appendingPathComponent(String(index), isDirectory: true)
+                try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+                let file = directory.appendingPathComponent("shared.txt")
+                try Data().write(to: file)
+                return file
+            }
+            let external = destination.appendingPathComponent("shared 3.txt")
+            manager.afterMove = { _, target in
+                if target.lastPathComponent == "shared 2.txt" {
+                    try Data("external".utf8).write(to: external, options: .withoutOverwriting)
+                }
+            }
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = try FileTransferTask(kind: .copy, sources: files, destinationDirectory: destination,
+                                              conflictPolicy: .keepBoth, fileManager: manager).run()
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            if count == 400 { print("COPY_BENCH count=\(count) seconds=\(elapsed)") }
+            let names = ["shared.txt", "shared 2.txt"] + (4...(count + 1)).map { "shared \($0).txt" }
+            #expect(result.createdURLs.map(\.lastPathComponent) == names)
+            #expect(try Data(contentsOf: external) == Data("external".utf8))
+        }
+    }
+
+    @Test("Long duplicate names leave room for the extension and growing suffix")
+    func longKeepBoth() throws {
+        try withDirectories { root, _ in
+            let source = root.appendingPathComponent(String(repeating: "n", count: 250) + ".txt")
+            try Data("payload".utf8).write(to: source)
+            let task = FileTransferTask(kind: .copy, sources: Array(repeating: source, count: 10),
+                                        destinationDirectory: root, conflictPolicy: .keepBoth)
+            let result = try task.run()
+            #expect(Set(result.createdURLs).count == 10)
+            for (index, url) in result.createdURLs.enumerated() {
+                #expect(url.lastPathComponent.utf8.count <= 255)
+                #expect(url.lastPathComponent.hasSuffix(" \(index + 2).txt"))
+                #expect(try Data(contentsOf: url) == Data("payload".utf8))
+            }
+            let history = try #require(result.creationHistory)
+            try history.undo()
+            #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == [source.lastPathComponent])
+            try history.redo()
+        }
+    }
+
+    @Test("Generated names respect complex graphemes and compound extensions")
+    func unicodeNumbering() {
+        let name = GeneratedFilename(in: FileManager.default.temporaryDirectory)
+        let cluster = "한👩🏽‍💻"
+        let stem = String(repeating: cluster, count: 50)
+        let result = name.make(stem: stem, suffix: " 28", fileExtension: ".tar.gz")
+        #expect(result.utf8.count <= name.limit)
+        #expect(result.hasSuffix(" 28.tar.gz"))
+        #expect(stem.hasPrefix(String(result.dropLast(" 28.tar.gz".count))))
     }
 }

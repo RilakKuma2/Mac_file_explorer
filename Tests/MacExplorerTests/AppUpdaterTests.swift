@@ -170,10 +170,21 @@ struct AppUpdaterTests {
             if case .success(42) = result { finished = true }
         }
         #expect(manager.hasActiveOperations)
+        #expect(FileOperationManager.hasPendingWrites)
         for _ in 0..<200 {
             if finished { break }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(finished)
+    }
+
+    @Test("Unreadable signing information cannot authorize an update")
+    func missingSignature() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("unsigned")
+        try Data("unsigned".utf8).write(to: file)
+        #expect(throws: UpdateError.self) { try UpdateInstaller.validateSignature(of: file, matching: file) }
     }
 }

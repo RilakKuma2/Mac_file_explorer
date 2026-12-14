@@ -1,3 +1,5 @@
+import ImageIO
+import UniformTypeIdentifiers
 import Foundation
 import Testing
 @testable import MacExplorer
@@ -241,10 +243,176 @@ struct FileSafetyTests {
                 #expect(try String(contentsOf: destination, encoding: .utf8) == "previous archive")
                 try transaction.commit()
                 let extracted = folder.appendingPathComponent(UUID().uuidString)
-                try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false)
-                try run(ArchiveService.extractionCommand(archive: destination, destination: extracted))
+                try ArchiveService.extract(destination, to: extracted)
                 #expect(try String(contentsOf: extracted.appendingPathComponent(source.lastPathComponent), encoding: .utf8) == "archive content")
             }
+        }
+    }
+
+    @Test("Undo will not discard a new descendant or an in-place edit")
+    func changedContents() throws {
+        try withFolder { root in
+            let nested = root.appendingPathComponent("nested")
+            try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+            let state = CreatedItemsHistoryState(urls: [root])
+            let child = nested.appendingPathComponent("later")
+            try Data("later".utf8).write(to: child)
+            #expect(throws: FileSystemServiceError.self) { try state.undo() }
+            let updated = CreatedItemsHistoryState(urls: [root])
+            try Data("edited later".utf8).write(to: child)
+            #expect(throws: FileSystemServiceError.self) { try updated.undo() }
+            #expect(try Data(contentsOf: child) == Data("edited later".utf8))
+        }
+    }
+
+    @Test("Undo temporary names fit even for long originals")
+    func longHistoryName() throws {
+        try withFolder { root in
+            let url = root.appendingPathComponent(String(repeating: "a", count: 230))
+            try Data().write(to: url)
+            let state = CreatedItemsHistoryState(urls: [url])
+            try state.undo()
+            try state.redo()
+            #expect(FileSystemService.entryExists(at: url))
+        }
+    }
+
+    @Test("Rotation preserves the original bytes of a multi-page TIFF")
+    func multipageImage() throws {
+        try withFolder { root in
+            let url = root.appendingPathComponent("pages.tiff")
+            let writer = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString, 2, nil))
+            let context = try #require(CGContext(data: nil, width: 4, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let frame = try #require(context.makeImage())
+            for _ in 0..<2 { CGImageDestinationAddImage(writer, frame, nil) }
+            try #require(CGImageDestinationFinalize(writer))
+            let before = try Data(contentsOf: url)
+            #expect(throws: ImageQuickActionError.multipleImages) {
+                try ImageQuickActionService.shared.rotate(url, clockwise: true)
+            }
+            #expect(try Data(contentsOf: url) == before)
+        }
+    }
+
+    @Test("ZIP archives contain the link, never the external directory contents")
+    func zipPreservesSymlinks() throws {
+        try withFolder { root in
+            let fm = FileManager.default
+            let source = root.appendingPathComponent("selected")
+            let other = root.appendingPathComponent("outside")
+            for folder in [source, other] { try fm.createDirectory(at: folder, withIntermediateDirectories: false) }
+            try Data("outside".utf8).write(to: other.appendingPathComponent("private.txt"))
+            try fm.createSymbolicLink(at: source.appendingPathComponent("link"), withDestinationURL: other)
+            let output = root.appendingPathComponent("test.zip")
+            let cmd = try #require(ArchiveService.creationCommand(format: .zip, sources: [source], destination: output))
+            let zip = Process()
+            zip.executableURL = cmd.executableURL
+            zip.currentDirectoryURL = cmd.currentDirectoryURL
+            zip.arguments = cmd.arguments
+            try zip.run()
+            zip.waitUntilExit()
+            try #require(zip.terminationStatus == 0)
+            let pipe = Pipe()
+            let list = Process()
+            list.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            list.arguments = ["-Z1", output.path]
+            list.standardOutput = pipe
+            try list.run()
+            let entries = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            list.waitUntilExit()
+            #expect(entries.contains("selected/link"))
+            #expect(!entries.contains("private.txt"))
+        }
+    }
+
+    @Test("Chained batch renames and unchanged entries undo and redo as one transaction")
+    func historyChains() throws {
+        try withFolder { root in
+            let service = FileSystemService()
+            let files = ["f", "ff", "note"].map { root.appendingPathComponent($0) }
+            for file in files { try Data(file.lastPathComponent.utf8).write(to: file) }
+            let renamed = try service.batchRename(Array(zip(files, ["ff", "fff", "note"])))
+            let history = MovedItemsHistoryState(Array(zip(renamed, files)))
+            #expect(history.moves.count == 2)
+            try history.apply(undo: true, using: service)
+            for file in files { #expect(try Data(contentsOf: file) == Data(file.lastPathComponent.utf8)) }
+            try history.apply(undo: false, using: service)
+            #expect(try Data(contentsOf: renamed[0]) == Data("f".utf8))
+            try FileManager.default.moveItem(at: renamed[0], to: root.appendingPathComponent("elsewhere"))
+            try Data("another".utf8).write(to: renamed[0])
+            #expect(throws: FileSystemServiceError.self) { try history.apply(undo: true, using: service) }
+            #expect(try Data(contentsOf: renamed[0]) == Data("another".utf8))
+        }
+    }
+
+    @Test("Failed extraction and late name collisions preserve unrelated files")
+    func extractionIsolation() throws {
+        try withFolder { folder in
+            let archive = folder.appendingPathComponent("docs.zip")
+            let target = folder.appendingPathComponent("docs", isDirectory: true)
+            try Data("invalid zip".utf8).write(to: archive)
+            #expect(throws: (any Error).self) { try ArchiveService.extract(archive, to: target) }
+            #expect(!FileSystemService.entryExists(at: target))
+
+            let other = target.appendingPathComponent("other.txt")
+            do {
+                let transaction = try ArchiveOutputTransaction(destination: target, replacing: false)
+                try FileManager.default.createDirectory(at: transaction.outputURL, withIntermediateDirectories: false)
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+                try Data("keep".utf8).write(to: other)
+                #expect(throws: FileSystemServiceError.self) { try transaction.commit() }
+            }
+            #expect(throws: FileSystemServiceError.self) { try ArchiveService.extract(archive, to: target) }
+            #expect(try Data(contentsOf: other) == Data("keep".utf8))
+        }
+    }
+
+    @Test("Archive replacement stops on edits before and after starting compression")
+    func archiveRevision() throws {
+        try withFolder { folder in
+            let target = folder.appendingPathComponent("archive.zip")
+            try Data("old".utf8).write(to: target)
+            let approval = try #require(FileEntryRevision(at: target))
+            try Data("before".utf8).write(to: target)
+            #expect(throws: FileSystemServiceError.self) {
+                try ArchiveOutputTransaction(destination: target, replacing: true, approval: approval)
+            }
+            let tx = try ArchiveOutputTransaction(destination: target, replacing: true)
+            try Data("new".utf8).write(to: tx.outputURL)
+            try Data("last change".utf8).write(to: target)
+            #expect(throws: FileSystemServiceError.self) { try tx.commit() }
+            #expect(try Data(contentsOf: target) == Data("last change".utf8))
+        }
+    }
+
+    @Test("Undoing a child creation restores an empty folder's eligibility for undo")
+    func nestedCreationHistory() throws {
+        try withFolder { root in
+            let folder = try FileSystemService.shared.createFolder(in: root, preferredName: "group")
+            let parent = CreatedItemsHistoryState(urls: [folder], expectEmptyDirectory: true)
+            let file = try FileSystemService.shared.createEmptyFile(in: folder, preferredName: ".hidden")
+            let child = CreatedItemsHistoryState(urls: [file])
+            #expect(throws: FileSystemServiceError.self) { try parent.undo() }
+            try child.undo()
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 123)], ofItemAtPath: folder.path)
+            try parent.undo()
+            #expect(!FileSystemService.entryExists(at: folder))
+            try parent.redo()
+            try child.redo()
+            #expect(FileSystemService.entryExists(at: file))
+        }
+    }
+
+    @Test("An empty directory substituted at the same path is never removed")
+    func replacedEmptyDirectory() throws {
+        try withFolder { root in
+            let folder = try FileSystemService.shared.createFolder(in: root, preferredName: "empty")
+            let state = CreatedItemsHistoryState(urls: [folder])
+            try FileManager.default.moveItem(at: folder, to: root.appendingPathComponent("old"))
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            #expect(throws: FileSystemServiceError.self) { try state.undo() }
+            #expect(FileSystemService.entryExists(at: folder))
         }
     }
 }

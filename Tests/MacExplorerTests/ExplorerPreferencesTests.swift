@@ -168,4 +168,16 @@ struct ExplorerPreferencesTests {
         #expect(store.refreshBookmarks())
         #expect(store.urls.map(\.path) == [renamed.path])
     }
+
+    @Test("Pinned folders follow overlapping renames only once")
+    func simultaneousPins() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = PinnedFolderStore(defaults: defaults, key: "Pinned")
+        let paths = ["f", "ff", "fff"].map { URL(fileURLWithPath: "/tmp/" + $0, isDirectory: true) }
+        _ = store.insert(Array(paths.prefix(2)), at: 0)
+        #expect(store.relocate([(paths[0], paths[1]), (paths[1], paths[2])]))
+        #expect(store.urls.map(\.path) == paths.suffix(2).map(\.path))
+    }
 }

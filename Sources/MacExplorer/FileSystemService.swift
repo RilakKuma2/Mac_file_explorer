@@ -223,10 +223,10 @@ final class FileSystemService {
         return destination
     }
 
-    func batchRename(_ changes: [(source: URL, name: String)]) throws -> [URL] {
+    func batchRename(_ changes: [(source: URL, name: String)], preservingWhitespace: Bool = false) throws -> [URL] {
         guard !changes.isEmpty else { throw FileSystemServiceError.noSelection }
         let prepared = try changes.map { change -> (source: URL, temporary: URL, destination: URL) in
-            let name = change.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = preservingWhitespace ? change.name : change.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
                 throw FileSystemServiceError.invalidName
             }
@@ -245,8 +245,21 @@ final class FileSystemService {
               Set(destinationPaths).count == destinationPaths.count else {
             throw FileSystemServiceError.nameConflict
         }
+        var caseSensitivity: [URL: Bool] = [:]
         for entry in prepared where Self.entryExists(at: entry.destination) {
-            guard originalPaths.contains(entry.destination.standardizedFileURL.path) else {
+            if originalPaths.contains(entry.destination.standardizedFileURL.path) { continue }
+            let parent = entry.source.deletingLastPathComponent()
+            if caseSensitivity[parent] == nil {
+                caseSensitivity[parent] = try parent.resourceValues(
+                    forKeys: [.volumeSupportsCaseSensitiveNamesKey]
+                ).volumeSupportsCaseSensitiveNames ?? true
+            }
+            // Only allow a different spelling of this same name. An unrelated
+            // hard link can share the inode, even on a case-sensitive volume.
+            guard caseSensitivity[parent] == false,
+                  entry.source.lastPathComponent.caseInsensitiveCompare(entry.destination.lastPathComponent) == .orderedSame,
+                  let identity = FileEntryIdentity(at: entry.source),
+                  FileEntryIdentity(at: entry.destination) == identity else {
                 throw FileSystemServiceError.nameConflict
             }
         }
@@ -325,7 +338,15 @@ final class FileSystemService {
     }
 
     func undoMoves(_ moves: [(current: URL, original: URL)]) throws {
+        let moves = moves.filter { $0.current.standardizedFileURL.path != $0.original.standardizedFileURL.path }
         guard !moves.isEmpty else { return }
+        if moves.allSatisfy({
+            $0.current.deletingLastPathComponent().standardizedFileURL.path
+                == $0.original.deletingLastPathComponent().standardizedFileURL.path
+        }) {
+            _ = try batchRename(moves.map { ($0.current, $0.original.lastPathComponent) }, preservingWhitespace: true)
+            return
+        }
         for move in moves {
             guard Self.entryExists(at: move.current) else {
                 throw CocoaError(.fileNoSuchFile)
@@ -390,6 +411,13 @@ final class FileSystemService {
     }
 
     func uniqueDestination(named originalName: String, in directory: URL, preservingExtension: Bool) -> URL {
+        var nextNumber = 2
+        return uniqueDestination(named: originalName, in: directory, preservingExtension: preservingExtension,
+                                 nextNumber: &nextNumber)
+    }
+
+    func uniqueDestination(named originalName: String, in directory: URL, preservingExtension: Bool,
+                           nextNumber: inout Int) -> URL {
         var candidate = directory.appendingPathComponent(originalName)
         guard Self.entryExists(at: candidate) else { return candidate }
 
@@ -399,13 +427,16 @@ final class FileSystemService {
             ? nameURL.deletingPathExtension().lastPathComponent
             : originalName
 
-        var index = 2
+        let filename = GeneratedFilename(in: directory)
+        let ext = pathExtension.isEmpty ? "" : "." + pathExtension
+        var index = max(2, nextNumber)
         repeat {
             let suffix = " \(index)"
-            let candidateName = pathExtension.isEmpty ? "\(stem)\(suffix)" : "\(stem)\(suffix).\(pathExtension)"
+            let candidateName = filename.make(stem: stem, suffix: suffix, fileExtension: ext)
             candidate = directory.appendingPathComponent(candidateName)
             index += 1
         } while Self.entryExists(at: candidate)
+        nextNumber = index
 
         return candidate
     }
@@ -416,7 +447,9 @@ final class FileSystemService {
             ? source.lastPathComponent
             : source.deletingPathExtension().lastPathComponent
         let copySuffix = L10n.text(" copy")
-        return pathExtension.isEmpty ? "\(stem)\(copySuffix)" : "\(stem)\(copySuffix).\(pathExtension)"
+        return GeneratedFilename(in: source.deletingLastPathComponent()).make(
+            stem: stem, suffix: copySuffix, fileExtension: pathExtension.isEmpty ? "" : "." + pathExtension
+        )
     }
 
     private func isDirectory(_ url: URL) -> Bool {
@@ -554,7 +587,8 @@ private struct FileSearchQuery {
         let matchedUnit = units.first { valueWithUnit.hasSuffix($0.0) }
         let numberText = matchedUnit.map { String(valueWithUnit.dropLast($0.0.count)) } ?? valueWithUnit
         guard let number = Double(numberText) else { return nil }
-        let bytes = Int64(number * (matchedUnit?.1 ?? 1))
+        let scaled = number * (matchedUnit?.1 ?? 1)
+        guard scaled.isFinite, scaled >= 0, let bytes = Int64(exactly: scaled.rounded(.down)) else { return nil }
         return symbol == ">" ? .greaterThan(bytes) : .lessThan(bytes)
     }
 

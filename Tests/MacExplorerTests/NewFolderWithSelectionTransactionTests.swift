@@ -231,4 +231,30 @@ struct NewFolderWithSelectionTransactionTests {
             #expect(!FileManager.default.fileExists(atPath: selected.path))
         }
     }
+
+    @Test("Undo and redo reject a replaced child before moving any sibling", arguments: [true, false])
+    func substitutedChild(undo: Bool) throws {
+        try withTemporaryDirectory { root in
+            let originals = ["a", "b"].map { root.appendingPathComponent($0) }
+            for url in originals { try Data("original".utf8).write(to: url) }
+            var historyMoves = 0
+            let tx = NewFolderWithSelectionTransaction(
+                parentDirectory: root, preferredName: "group", selectedURLs: originals
+            ) { phase, _, _, _ in
+                if phase == (undo ? .undo : .redo) { historyMoves += 1 }
+            }
+            let result = try tx.perform()
+            if !undo { try tx.undo() }
+            let current = undo ? result.movedURLs : originals
+            try FileManager.default.moveItem(at: current[1], to: root.appendingPathComponent("kept"))
+            try Data("unrelated".utf8).write(to: current[1])
+            #expect(throws: NewFolderWithSelectionTransactionError.self) {
+                if undo { try tx.undo() } else { try tx.redo() }
+            }
+            #expect(historyMoves == 0)
+            #expect(try Data(contentsOf: current[1]) == Data("unrelated".utf8))
+            #expect(try Data(contentsOf: current[0]) == Data("original".utf8))
+            #expect(FileSystemService.entryExists(at: result.folderURL) == undo)
+        }
+    }
 }

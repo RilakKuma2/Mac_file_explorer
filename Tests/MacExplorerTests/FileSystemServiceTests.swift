@@ -222,4 +222,48 @@ struct FileSystemServiceTests {
             #expect(results.count < 100)
         }
     }
+
+    @Test("Unsafe size filters cannot trap or overflow after scaling")
+    func sizeFilters() throws {
+        try withTemporaryDirectory { root in
+            try Data(repeating: 0, count: 1600).write(to: root.appendingPathComponent("test"))
+            for input in ["1e30", "NaN", "inf", "-1", "9223372036854775808", "100000000TB"] {
+                #expect(service.search(in: root, query: "size:>" + input, showHidden: true).isEmpty)
+            }
+            #expect(service.search(in: root, query: "size:>1.5KB", showHidden: true).count == 1)
+        }
+    }
+
+    @Test("A case-only rename can be undone, redone and included in a batch")
+    func caseOnlyRenameHistory() throws {
+        try withTemporaryDirectory { directory in
+            let manager = FileManager.default
+            let service = FileSystemService()
+            let source = directory.appendingPathComponent("readme.txt")
+            try Data("note".utf8).write(to: source)
+            let renamed = try service.rename(source, to: "README.txt")
+            let history = MovedItemsHistoryState([(renamed, source)])
+            try history.apply(undo: true, using: service)
+            #expect(try manager.contentsOfDirectory(atPath: directory.path) == ["readme.txt"])
+            try history.apply(undo: false, using: service)
+            #expect(try manager.contentsOfDirectory(atPath: directory.path) == ["README.txt"])
+            _ = try service.batchRename([(renamed, "Readme.txt")])
+            #expect(try manager.contentsOfDirectory(atPath: directory.path) == ["Readme.txt"])
+        }
+    }
+
+    @Test("A distinct hard link is still a name collision")
+    func hardLinkCollision() throws {
+        try withTemporaryDirectory { directory in
+            let source = directory.appendingPathComponent("file")
+            let other = directory.appendingPathComponent("alias")
+            try Data("note".utf8).write(to: source)
+            try FileManager.default.linkItem(at: source, to: other)
+            #expect(throws: FileSystemServiceError.self) {
+                try FileSystemService.shared.batchRename([(source, "alias")])
+            }
+            #expect(FileSystemService.entryExists(at: source))
+            #expect(FileSystemService.entryExists(at: other))
+        }
+    }
 }

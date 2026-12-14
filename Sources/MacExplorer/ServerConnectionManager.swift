@@ -28,10 +28,17 @@ final class ServerConnectionManager {
     private let supportedSchemes = Set(["smb", "cifs", "nfs", "http", "https", "ftp", "afp"])
 
     var savedServers: [String] {
-        UserDefaults.standard.stringArray(forKey: savedServersKey) ?? []
+        defaults.stringArray(forKey: savedServersKey) ?? []
     }
 
-    private init() {}
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let existing = savedServers
+        let sanitized = existing.compactMap { try? normalizedAddress($0) }
+        if sanitized != existing { defaults.set(sanitized, forKey: savedServersKey) }
+    }
 
     func normalizedAddress(_ rawValue: String) throws -> String {
         var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -41,7 +48,12 @@ final class ServerConnectionManager {
             throw ServerConnectionError.invalidAddress
         }
         guard supportedSchemes.contains(scheme) else { throw ServerConnectionError.unsupportedProtocol }
-        return value
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = components.host, !host.isEmpty else { throw ServerConnectionError.invalidAddress }
+        // Let the system request credentials. Never persist or display URL passwords.
+        components.password = nil
+        guard let address = components.string else { throw ServerConnectionError.invalidAddress }
+        return address
     }
 
     @discardableResult
@@ -62,7 +74,7 @@ final class ServerConnectionManager {
         let address = try normalizedAddress(rawValue)
         var values = savedServers.filter { $0.caseInsensitiveCompare(address) != .orderedSame }
         values.insert(address, at: 0)
-        UserDefaults.standard.set(Array(values.prefix(50)), forKey: savedServersKey)
+        defaults.set(Array(values.prefix(50)), forKey: savedServersKey)
     }
 
     func replace(_ originalAddress: String, with rawValue: String) throws {
@@ -72,12 +84,12 @@ final class ServerConnectionManager {
                 && $0.caseInsensitiveCompare(address) != .orderedSame
         }
         values.insert(address, at: 0)
-        UserDefaults.standard.set(Array(values.prefix(50)), forKey: savedServersKey)
+        defaults.set(Array(values.prefix(50)), forKey: savedServersKey)
     }
 
     func remove(_ address: String) {
         let values = savedServers.filter { $0.caseInsensitiveCompare(address) != .orderedSame }
-        UserDefaults.standard.set(values, forKey: savedServersKey)
+        defaults.set(values, forKey: savedServersKey)
     }
 
     func browseNetworkInFinder() throws {

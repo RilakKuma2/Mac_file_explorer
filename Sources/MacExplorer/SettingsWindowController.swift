@@ -310,6 +310,12 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private static func relaunchApplication() {
+        guard !FileOperationManager.hasPendingWrites else {
+            let alert = NSAlert()
+            alert.messageText = L10n.text("Wait for file operations to finish before quitting.")
+            alert.runModal()
+            return
+        }
         let appURL = Bundle.main.bundleURL
         guard appURL.pathExtension == "app" else { NSApp.terminate(nil); return }
         let configuration = NSWorkspace.OpenConfiguration()

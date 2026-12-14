@@ -72,7 +72,9 @@ final class BatchRenameAccessoryView: NSView {
         let start = Int(startField.stringValue) ?? 1
 
         if mode != .format, primary.isEmpty { throw FileSystemServiceError.invalidName }
-        if mode == .replace, primary.isEmpty { throw FileSystemServiceError.invalidName }
+        if mode == .format, start.addingReportingOverflow(max(0, items.count - 1)).overflow {
+            throw FileSystemServiceError.invalidName
+        }
         if mode == .format, primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw FileSystemServiceError.invalidName
         }

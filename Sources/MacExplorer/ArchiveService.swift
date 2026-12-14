@@ -172,10 +172,12 @@ enum ArchiveService {
         in directory: URL,
         fileManager: FileManager = .default
     ) -> URL {
+        let filename = GeneratedFilename(in: directory)
         var index = 1
         while true {
-            let numberedBase = index == 1 ? baseName : "\(baseName) \(index)"
-            let candidate = directory.appendingPathComponent(numberedBase + format.filenameSuffix)
+            let name = filename.make(stem: baseName, suffix: index == 1 ? "" : " \(index)",
+                                     fileExtension: format.filenameSuffix)
+            let candidate = directory.appendingPathComponent(name)
             if !FileSystemService.entryExists(at: candidate) { return candidate }
             index += 1
         }
@@ -198,7 +200,7 @@ enum ArchiveService {
             return ArchiveCommand(
                 executableURL: URL(fileURLWithPath: "/usr/bin/zip"),
                 arguments: [
-                    "-r", "-q", "-dg", "-ds", "1m", "-\(compressionLevel.conventionalValue)",
+                    "-r", "-y", "-q", "-dg", "-ds", "1m", "-\(compressionLevel.conventionalValue)",
                     destination.path, "--"
                 ] + relativeNames.map { "./" + $0 },
                 currentDirectoryURL: parent,
@@ -322,6 +324,25 @@ enum ArchiveService {
             }
             .joined(separator: ":")
         return result
+    }
+
+    /// Unpack privately on the destination volume. The public name is claimed
+    /// only after the helper succeeds, and is never removed on failure.
+    static func extract(_ archive: URL, to destination: URL) throws {
+        let transaction = try ArchiveOutputTransaction(destination: destination, replacing: false)
+        try FileManager.default.createDirectory(at: transaction.outputURL, withIntermediateDirectories: false)
+        let command = extractionCommand(archive: archive, destination: transaction.outputURL)
+        let process = Process()
+        process.executableURL = command.executableURL
+        process.arguments = command.arguments
+        process.currentDirectoryURL = command.currentDirectoryURL
+        if let environment = command.environment { process.environment = environment }
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw CocoaError(.fileReadCorruptFile) }
+        try transaction.commit()
     }
 
     static func extractionCommand(archive: URL, destination: URL) -> ArchiveCommand {

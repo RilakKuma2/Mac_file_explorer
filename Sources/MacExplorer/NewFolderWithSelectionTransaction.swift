@@ -68,6 +68,7 @@ final class NewFolderWithSelectionTransaction {
     private var state: State = .ready
     private var completedResult: Result?
     private var appliedFolderIdentity: FolderIdentity?
+    private var itemIdentities: [FileEntryIdentity] = []
 
     init(
         parentDirectory: URL,
@@ -90,6 +91,12 @@ final class NewFolderWithSelectionTransaction {
             throw FileSystemServiceError.invalidName
         }
         try validateOriginalSelection()
+        itemIdentities = try originalURLs.map { url in
+            guard let identity = FileEntryIdentity(at: url) else {
+                throw NewFolderWithSelectionTransactionError.selectionChanged
+            }
+            return identity
+        }
 
         let folderURL = FileSystemService.shared.uniqueDestination(
             named: name,
@@ -246,8 +253,12 @@ final class NewFolderWithSelectionTransaction {
         phase: MovePhase,
         rollbackPhase: MovePhase
     ) throws {
-        for move in moves {
-            guard itemExists(at: move.source), !itemExists(at: move.destination) else {
+        guard moves.count == itemIdentities.count else {
+            throw NewFolderWithSelectionTransactionError.invalidState
+        }
+        for (index, move) in moves.enumerated() {
+            guard FileEntryIdentity(at: move.source) == itemIdentities[index],
+                  !itemExists(at: move.destination) else {
                 throw NewFolderWithSelectionTransactionError.selectionChanged
             }
         }
@@ -256,6 +267,9 @@ final class NewFolderWithSelectionTransaction {
         do {
             for (index, move) in moves.enumerated() {
                 try moveHook?(phase, index, move.source, move.destination)
+                guard FileEntryIdentity(at: move.source) == itemIdentities[index] else {
+                    throw NewFolderWithSelectionTransactionError.selectionChanged
+                }
                 try manager.moveItem(at: move.source, to: move.destination)
                 completed.append(move)
             }
@@ -264,6 +278,10 @@ final class NewFolderWithSelectionTransaction {
             for (index, move) in completed.reversed().enumerated() {
                 do {
                     try moveHook?(rollbackPhase, index, move.destination, move.source)
+                    let originalIndex = completed.count - 1 - index
+                    guard FileEntryIdentity(at: move.destination) == itemIdentities[originalIndex] else {
+                        throw NewFolderWithSelectionTransactionError.selectionChanged
+                    }
                     try manager.moveItem(at: move.destination, to: move.source)
                 } catch {
                     rollbackError = rollbackError ?? error

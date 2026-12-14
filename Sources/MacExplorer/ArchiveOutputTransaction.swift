@@ -5,15 +5,16 @@ final class ArchiveOutputTransaction {
     let outputURL: URL
     private let destination: URL
     private let container: URL
-    private let originalIdentity: FileEntryIdentity?
+    private var originalRevision: FileEntryRevision?
     private let manager: FileManager
     private var preserveForRecovery = false
 
-    init(destination: URL, replacing: Bool, fileManager: FileManager = .default) throws {
+    init(destination: URL, replacing: Bool, approval: FileEntryRevision? = nil, fileManager: FileManager = .default) throws {
         self.destination = destination
         manager = fileManager
-        originalIdentity = FileEntryIdentity(at: destination)
-        if originalIdentity != nil && !replacing { throw FileSystemServiceError.nameConflict }
+        originalRevision = FileEntryRevision(at: destination)
+        if let approval, originalRevision != approval { throw FileSystemServiceError.nameConflict }
+        if originalRevision != nil && !replacing { throw FileSystemServiceError.nameConflict }
         if let values = try? destination.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
            values.isDirectory == true, values.isSymbolicLink != true {
             throw FileSystemServiceError.nameConflict
@@ -24,23 +25,40 @@ final class ArchiveOutputTransaction {
     }
 
     func commit() throws {
-        guard FileEntryIdentity(at: destination) == originalIdentity else {
+        guard FileEntryRevision(at: destination) == originalRevision else {
             throw FileSystemServiceError.nameConflict
         }
         guard FileSystemService.entryExists(at: outputURL) else { throw CocoaError(.fileNoSuchFile) }
         let backup = container.appendingPathComponent("previous-" + UUID().uuidString)
-        if originalIdentity != nil { try manager.moveItem(at: destination, to: backup) }
+        if originalRevision != nil { try manager.moveItem(at: destination, to: backup) }
+        let saved = FileEntryRevision(at: backup)
         do {
+            if let originalRevision {
+                guard let saved, originalRevision.matchesAfterRename(saved) else {
+                    throw FileSystemServiceError.nameConflict
+                }
+            }
             try manager.moveItem(at: outputURL, to: destination)
         } catch {
-            if originalIdentity != nil {
-                do { try manager.moveItem(at: backup, to: destination) }
+            if originalRevision != nil {
+                do {
+                    try manager.moveItem(at: backup, to: destination)
+                    if let originalRevision, let restored = FileEntryRevision(at: destination),
+                       originalRevision.matchesAfterRename(restored) {
+                        self.originalRevision = restored
+                    }
+                }
                 catch {
                     preserveForRecovery = true
                     throw FileRecoveryError(underlyingError: error, preservedURLs: [backup, outputURL])
                 }
             }
             throw error
+        }
+        if let saved, FileEntryRevision(at: backup) != saved {
+            preserveForRecovery = true
+            throw FileRecoveryError(underlyingError: FileSystemServiceError.nameConflict,
+                                    preservedURLs: [backup, destination])
         }
         try? manager.removeItem(at: container)
     }

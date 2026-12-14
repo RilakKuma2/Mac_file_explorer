@@ -28,119 +28,6 @@ private final class DirectoryMetadataLoadToken {
     }
 }
 
-final class CreatedItemsHistoryState {
-    private struct StashedItem {
-        let original: URL
-        let stashed: URL
-        let container: URL
-    }
-
-    private let originalURLs: [URL]
-    private let identities: [URL: FileEntryIdentity]
-    private var stashedItems: [StashedItem] = []
-    private let manager: FileManager
-    private var needsRecovery = false
-
-    init(urls: [URL], fileManager: FileManager = .default) {
-        originalURLs = urls
-        identities = Dictionary(urls.compactMap { url in
-            FileEntryIdentity(at: url).map { (url, $0) }
-        }, uniquingKeysWith: { first, _ in first })
-        manager = fileManager
-    }
-
-    func undo() throws {
-        guard !needsRecovery else { throw FileSystemServiceError.nameConflict }
-        guard stashedItems.isEmpty else { return }
-        for original in originalURLs {
-            guard let expected = identities[original],
-                  FileEntryIdentity(at: original) == expected else {
-                throw FileSystemServiceError.nameConflict
-            }
-        }
-        var moved: [StashedItem] = []
-        do {
-            for original in originalURLs {
-                guard FileSystemService.entryExists(at: original) else {
-                    throw CocoaError(.fileNoSuchFile)
-                }
-                // Keep the undo stash on the item's own volume. For a large
-                // paste this stays an atomic rename instead of becoming a full
-                // copy to the system temporary directory.
-                let container = try manager.url(
-                    for: .itemReplacementDirectory,
-                    in: .userDomainMask,
-                    appropriateFor: original,
-                    create: true
-                )
-                let stashed = container.appendingPathComponent(
-                    UUID().uuidString + "-" + original.lastPathComponent,
-                    isDirectory: original.hasDirectoryPath
-                )
-                do {
-                    try manager.moveItem(at: original, to: stashed)
-                } catch {
-                    try? manager.removeItem(at: container)
-                    throw error
-                }
-                moved.append(StashedItem(original: original, stashed: stashed, container: container))
-            }
-            stashedItems = moved
-        } catch {
-            var preserved: [URL] = []
-            for item in moved.reversed() {
-                do {
-                    try manager.moveItem(at: item.stashed, to: item.original)
-                    try? manager.removeItem(at: item.container)
-                } catch {
-                    preserved.append(item.stashed)
-                }
-            }
-            if !preserved.isEmpty {
-                needsRecovery = true
-                throw FileRecoveryError(underlyingError: error, preservedURLs: preserved)
-            }
-            throw error
-        }
-    }
-
-    func redo() throws {
-        guard !needsRecovery else { throw FileSystemServiceError.nameConflict }
-        guard !stashedItems.isEmpty else { return }
-        let items = stashedItems
-        var restored: [StashedItem] = []
-        do {
-            for item in items {
-                guard !FileSystemService.entryExists(at: item.original) else {
-                    throw FileSystemServiceError.nameConflict
-                }
-                try manager.moveItem(at: item.stashed, to: item.original)
-                restored.append(item)
-            }
-            stashedItems.removeAll(keepingCapacity: true)
-            for item in items { try? manager.removeItem(at: item.container) }
-        } catch {
-            var preserved: [URL] = []
-            for item in restored.reversed() {
-                do { try manager.moveItem(at: item.original, to: item.stashed) }
-                catch { preserved.append(item.original) }
-            }
-            if !preserved.isEmpty {
-                needsRecovery = true
-                preserved += items.filter { FileSystemService.entryExists(at: $0.stashed) }.map(\.stashed)
-                throw FileRecoveryError(underlyingError: error, preservedURLs: preserved)
-            }
-            throw error
-        }
-    }
-
-    deinit {
-        if !needsRecovery {
-            for item in stashedItems { try? manager.removeItem(at: item.container) }
-        }
-    }
-}
-
 private struct ExplorerFileUndoAction {
     let undo: () throws -> Void
     let redo: () throws -> Void
@@ -1454,22 +1341,17 @@ final class MainViewController: NSViewController,
         fileRedoActions.removeAll()
     }
 
-    private func registerCreatedItemsUndo(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        let state = CreatedItemsHistoryState(urls: urls)
+    private func registerCreatedItemsUndo(_ state: CreatedItemsHistoryState) {
         registerFileUndo(undo: { try state.undo() }, redo: { try state.redo() })
     }
 
-    private func registerMovesUndo(_ moves: [(current: URL, original: URL)]) {
-        guard !moves.isEmpty else { return }
+    private func registerMovesUndo(_ state: MovedItemsHistoryState) {
+        guard !state.moves.isEmpty else { return }
         let relocatePins: (Bool) -> Void = { reverse in
             let work = {
-                for move in moves {
-                    ExplorerPreferences.relocatePinnedFolder(
-                        from: reverse ? move.current : move.original,
-                        to: reverse ? move.original : move.current
-                    )
-                }
+                _ = ExplorerPreferences.relocatePinnedFolders(state.moves.map {
+                    reverse ? ($0.current, $0.original) : ($0.original, $0.current)
+                })
             }
             if Thread.isMainThread { work() }
             else { DispatchQueue.main.sync(execute: work) }
@@ -1477,11 +1359,11 @@ final class MainViewController: NSViewController,
         relocatePins(false)
         registerFileUndo(
             undo: { [fileSystem] in
-                try fileSystem.undoMoves(moves)
+                try state.apply(undo: true, using: fileSystem)
                 relocatePins(true)
             },
             redo: { [fileSystem] in
-                try fileSystem.undoMoves(moves.map { (current: $0.original, original: $0.current) })
+                try state.apply(undo: false, using: fileSystem)
                 relocatePins(false)
             }
         )
@@ -1909,9 +1791,8 @@ final class MainViewController: NSViewController,
     func acceptShelfItems(kind: FileTransferKind) {
         let urls = FileShelf.shared.urls
         guard !urls.isEmpty, let destination = currentLocation.folderURL else { return }
-        startTransfer(kind: kind, urls: urls, destination: destination) { createdURLs in
-            if kind == .move { FileShelf.shared.remove(urls) }
-            if !createdURLs.isEmpty { self.loadDirectory(selectURLs: createdURLs) }
+        startTransfer(kind: kind, urls: urls, destination: destination) { result in
+            if kind == .move { FileShelf.shared.remove(result.completedMoves.map(\.source)) }
         }
     }
 
@@ -2245,7 +2126,7 @@ final class MainViewController: NSViewController,
     @objc func newFolder(_ sender: Any?) {
         guard canCreateItems else { return }
         let destination = currentURL
-        performCreatedItemMutation(renameAfterCreation: true) { [fileSystem] in
+        performCreatedItemMutation(creatingFolder: true) { [fileSystem] in
             try fileSystem.createFolder(in: destination)
         }
     }
@@ -2313,22 +2194,25 @@ final class MainViewController: NSViewController,
         }
     }
 
-    private func performCreatedItemMutation(renameAfterCreation: Bool = false, _ operation: @escaping () throws -> URL) {
+    private func performCreatedItemMutation(creatingFolder: Bool = false, _ operation: @escaping () throws -> URL) {
         guard canCreateItems else { return }
         let locationAtStart = currentLocation
         let operationGeneration = locationGeneration
         isPerformingStandaloneMutation = true
         watcher.stop()
         updateControls()
-        FileOperationManager.shared.performSerializedMutation(operation) { [weak self] result in
+        FileOperationManager.shared.performSerializedMutation({
+            let url = try operation()
+            return (url, CreatedItemsHistoryState(urls: [url], expectEmptyDirectory: creatingFolder))
+        }) { [weak self] result in
             guard let self else { return }
             self.isPerformingStandaloneMutation = false
             switch result {
-            case .success(let created):
-                self.registerCreatedItemsUndo([created])
+            case .success(let (created, history)):
+                self.registerCreatedItemsUndo(history)
                 if self.locationGeneration == operationGeneration,
                    self.currentLocation == locationAtStart {
-                    if renameAfterCreation { self.pendingNewFolderRename = created }
+                    if creatingFolder { self.pendingNewFolderRename = created }
                     self.loadDirectory(selectURL: created)
                 } else {
                     self.updateControls()
@@ -2498,7 +2382,7 @@ final class MainViewController: NSViewController,
         options: ArchiveCreationOptions
     ) {
         let requested = parent.appendingPathComponent(options.baseName + options.format.filenameSuffix)
-        guard FileSystemService.entryExists(at: requested) else {
+        guard let approval = FileEntryRevision(at: requested) else {
             startCompression(urls: urls, destination: requested, options: options)
             return
         }
@@ -2517,7 +2401,7 @@ final class MainViewController: NSViewController,
             guard let self else { return }
             switch response {
             case .alertFirstButtonReturn:
-                self.startCompression(urls: urls, destination: requested, options: options, replacing: true)
+                self.startCompression(urls: urls, destination: requested, options: options, approval: approval)
             case .alertSecondButtonReturn:
                 let unique = ArchiveService.uniqueDestination(
                     baseName: options.baseName,
@@ -2537,10 +2421,13 @@ final class MainViewController: NSViewController,
         urls: [URL],
         destination: URL,
         options: ArchiveCreationOptions,
-        replacing: Bool = false
+        approval: FileEntryRevision? = nil
     ) {
         let transaction: ArchiveOutputTransaction
-        do { transaction = try ArchiveOutputTransaction(destination: destination, replacing: replacing) }
+        do {
+            transaction = try ArchiveOutputTransaction(destination: destination, replacing: approval != nil,
+                                                       approval: approval)
+        }
         catch { present(error: error); return }
         guard let command = ArchiveService.creationCommand(
             format: options.format,
@@ -2594,41 +2481,18 @@ final class MainViewController: NSViewController,
             in: parent,
             preservingExtension: false
         )
-        do {
-            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
-        } catch {
-            present(error: error)
-            return
-        }
-
+        let generation = locationGeneration
         statusLabel.stringValue = L10n.text("Extracting archive") + "…"
-        let command = ArchiveService.extractionCommand(archive: archive, destination: destination)
-        let process = Process()
-        process.executableURL = command.executableURL
-        process.arguments = command.arguments
-        process.currentDirectoryURL = command.currentDirectoryURL
-        if let environment = command.environment { process.environment = environment }
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let destinationIdentity = FileEntryIdentity(at: destination)
         FileOperationManager.shared.performSerializedMutation({
-            guard destinationIdentity != nil,
-                  FileEntryIdentity(at: destination) == destinationIdentity else {
-                throw FileSystemServiceError.nameConflict
-            }
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { throw CocoaError(.fileReadCorruptFile) }
+            try ArchiveService.extract(archive, to: destination)
         }) { [weak self] result in
+            guard let self else { return }
             switch result {
             case .success:
-                self?.loadDirectory(selectURL: destination)
+                if self.locationGeneration == generation { self.loadDirectory(selectURL: destination) }
             case .failure(let error):
-                if FileEntryIdentity(at: destination) == destinationIdentity {
-                    try? FileManager.default.removeItem(at: destination)
-                }
-                self?.updateControls()
-                self?.present(message: L10n.text("Extraction failed"), detail: error.localizedDescription)
+                self.updateControls()
+                self.present(message: L10n.text("Extraction failed"), detail: error.localizedDescription)
             }
         }
     }
@@ -2664,9 +2528,11 @@ final class MainViewController: NSViewController,
         let preferredName = urls.count == 1
             ? urls[0].deletingPathExtension().lastPathComponent + ".pdf"
             : L10n.text("Images.pdf")
-        let destination = fileSystem.uniqueDestination(named: preferredName, in: parent, preservingExtension: true)
-        runImageQuickAction(selectURL: destination) {
-            try ImageQuickActionService.shared.createPDF(from: urls, at: destination)
+        var destination: URL?
+        runImageQuickAction(selectURLProvider: { destination }) { [fileSystem] in
+            let url = fileSystem.uniqueDestination(named: preferredName, in: parent, preservingExtension: true)
+            destination = url
+            try ImageQuickActionService.shared.createPDF(from: urls, at: url)
         }
     }
 
@@ -2707,6 +2573,7 @@ final class MainViewController: NSViewController,
             guard response == .alertFirstButtonReturn, let self else { return }
             let format = formats[max(0, formatPopup.indexOfSelectedItem)]
             let size = sizes[max(0, sizePopup.indexOfSelectedItem)]
+            let preserveMetadata = metadata.state == .on
             var firstDestination: URL?
             self.runImageQuickAction(selectURLProvider: { firstDestination }) {
                 for url in urls {
@@ -2718,7 +2585,7 @@ final class MainViewController: NSViewController,
                         to: destination,
                         format: format,
                         size: size,
-                        preserveMetadata: metadata.state == .on
+                        preserveMetadata: preserveMetadata
                     )
                 }
             }
@@ -2765,16 +2632,14 @@ final class MainViewController: NSViewController,
         selectURLProvider: @escaping () -> URL?,
         operation: @escaping () throws -> Void
     ) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try operation() }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .success:
-                    self.loadDirectory(selectURL: selectURLProvider())
-                case .failure(let error):
-                    self.present(error: error)
-                }
+        let generation = locationGeneration
+        FileOperationManager.shared.performSerializedMutation(operation) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                if generation == self.locationGeneration { self.loadDirectory(selectURL: selectURLProvider()) }
+            case .failure(let error):
+                self.present(error: error)
             }
         }
     }
@@ -2860,11 +2725,24 @@ final class MainViewController: NSViewController,
             do {
                 let names = try accessory.proposedNames(for: items)
                 let originals = items.map(\.url)
-                let renamed = try self.fileSystem.batchRename(Array(zip(items.map(\.url), names)))
-                self.registerMovesUndo(Array(zip(renamed, originals)).map {
-                    (current: $0.0, original: $0.1)
-                })
-                self.loadDirectory(selectURLs: renamed)
+                let generation = self.locationGeneration
+                self.isPerformingStandaloneMutation = true
+                self.updateControls()
+                FileOperationManager.shared.performSerializedMutation({ [fileSystem = self.fileSystem] in
+                    let renamed = try fileSystem.batchRename(Array(zip(originals, names)))
+                    return (renamed, MovedItemsHistoryState(Array(zip(renamed, originals))))
+                }) { [weak self] result in
+                    guard let self else { return }
+                    self.isPerformingStandaloneMutation = false
+                    self.updateControls()
+                    switch result {
+                    case let .success((renamed, history)):
+                        self.registerMovesUndo(history)
+                        if generation == self.locationGeneration { self.loadDirectory(selectURLs: renamed) }
+                    case .failure(let error):
+                        self.present(error: error)
+                    }
+                }
             } catch {
                 self.present(error: error)
             }
@@ -2905,13 +2783,13 @@ final class MainViewController: NSViewController,
         if case .folder = currentLocation { watcher.stop() }
         updateControls()
         FileOperationManager.shared.performSerializedMutation({ [fileSystem] in
-            try fileSystem.trash(urls)
+            MovedItemsHistoryState(try fileSystem.trash(urls).map { ($0.trashed, $0.original) })
         }) { [weak self] result in
             guard let self else { return }
             self.isPerformingStandaloneMutation = false
             switch result {
             case .success(let trashed):
-                self.registerMovesUndo(trashed.map { (current: $0.trashed, original: $0.original) })
+                self.registerMovesUndo(trashed)
                 guard self.locationGeneration == operationGeneration,
                       self.currentLocation == locationAtStart else {
                     self.updateControls()
@@ -2956,39 +2834,27 @@ final class MainViewController: NSViewController,
         urls: [URL],
         destination: URL,
         clearPasteboardOnSuccess: Bool = false,
-        onSuccess: (([URL]) -> Void)? = nil
+        onTransferResult: ((FileTransferResult) -> Void)? = nil
     ) {
         guard !urls.isEmpty, !isPerformingStandaloneMutation, !isPerformingFileUndo else { return }
         let normalizedDestination = destination.standardizedFileURL
         let expectedPasteboardChangeCount = clearPasteboardOnSuccess
             ? NSPasteboard.general.changeCount
             : nil
-        let conflicts = urls.filter {
-            let requested = normalizedDestination.appendingPathComponent($0.lastPathComponent).standardizedFileURL
-            return requested != $0.standardizedFileURL && FileManager.default.fileExists(atPath: requested.path)
-        }
-        if !conflicts.isEmpty, let window = view.window {
-            let containsFolderConflict = conflicts.contains { source in
-                let requested = normalizedDestination.appendingPathComponent(source.lastPathComponent)
-                var sourceIsDirectory: ObjCBool = false
-                var destinationIsDirectory: ObjCBool = false
-                return FileManager.default.fileExists(atPath: source.path, isDirectory: &sourceIsDirectory)
-                    && sourceIsDirectory.boolValue
-                    && FileManager.default.fileExists(atPath: requested.path, isDirectory: &destinationIsDirectory)
-                    && destinationIsDirectory.boolValue
-            }
+        let conflicts = TransferConflicts(sources: urls, destination: normalizedDestination)
+        if !conflicts.existing.isEmpty, let window = view.window {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = String(format: L10n.text("%d item name conflicts"), conflicts.count)
-            alert.informativeText = containsFolderConflict
-                ? L10n.text("Folders with the same name can’t be replaced safely. Keep both folders or skip those items.")
+            alert.messageText = String(format: L10n.text("%d item name conflicts"), conflicts.existing.count)
+            alert.informativeText = !conflicts.allowsReplacement
+                ? L10n.text("A folder or repeated name prevents replacement. Keep both or skip conflicting items.")
                 : L10n.text("The destination already contains items with the same names. Choose how to continue for all conflicts.")
             // Keep Both is deliberately the default: pressing Return must never
             // select the destructive choice in a conflict sheet. Replacing one
             // folder with another is not offered until recursive merge has a
             // complete per-child undo journal.
             alert.addButton(withTitle: L10n.text("Keep Both"))
-            if !containsFolderConflict {
+            if conflicts.allowsReplacement {
                 alert.addButton(withTitle: L10n.text("Replace"))
             }
             alert.addButton(withTitle: L10n.text("Skip"))
@@ -2997,7 +2863,7 @@ final class MainViewController: NSViewController,
             alert.beginSheetModal(for: window) { [weak self] response in
                 guard let self else { return }
                 let policy: FileConflictPolicy
-                if containsFolderConflict {
+                if !conflicts.allowsReplacement {
                     switch response {
                     case .alertFirstButtonReturn: policy = .keepBoth
                     case .alertSecondButtonReturn: policy = .skip
@@ -3016,9 +2882,10 @@ final class MainViewController: NSViewController,
                     urls: urls,
                     destination: normalizedDestination,
                     conflictPolicy: policy,
+                    approvedReplacements: conflicts.existing,
                     clearPasteboardOnSuccess: clearPasteboardOnSuccess,
                     expectedPasteboardChangeCount: expectedPasteboardChangeCount,
-                    onSuccess: onSuccess
+                    onTransferResult: onTransferResult
                 )
             }
             return
@@ -3030,7 +2897,7 @@ final class MainViewController: NSViewController,
             conflictPolicy: .keepBoth,
             clearPasteboardOnSuccess: clearPasteboardOnSuccess,
             expectedPasteboardChangeCount: expectedPasteboardChangeCount,
-            onSuccess: onSuccess
+            onTransferResult: onTransferResult
         )
     }
 
@@ -3039,9 +2906,10 @@ final class MainViewController: NSViewController,
         urls: [URL],
         destination: URL,
         conflictPolicy: FileConflictPolicy,
+        approvedReplacements: [String: FileEntryRevision]? = nil,
         clearPasteboardOnSuccess: Bool,
         expectedPasteboardChangeCount: Int?,
-        onSuccess: (([URL]) -> Void)?
+        onTransferResult: ((FileTransferResult) -> Void)?
     ) {
         let currentFolder = currentLocation.folderURL?.standardizedFileURL
         let operationLocationGeneration = locationGeneration
@@ -3060,8 +2928,14 @@ final class MainViewController: NSViewController,
             sources: urls,
             destination: destination,
             conflictPolicy: conflictPolicy,
+            approvedReplacements: approvedReplacements,
             parentWindow: view.window
         ) { [weak self] result in
+            switch result {
+            case .success(let completed): onTransferResult?(completed)
+            case .failure(let error):
+                if let partial = error as? FileTransferPartialFailure { onTransferResult?(partial.partialResult) }
+            }
             guard let self else { return }
             switch result {
             case .success(let transferResult):
@@ -3081,7 +2955,7 @@ final class MainViewController: NSViewController,
                     }
                 }
                 self.updateControls()
-                onSuccess?(createdURLs)
+
             case .failure(let error):
                 let partialFailure = error as? FileTransferPartialFailure
                 let partialResult = partialFailure?.partialResult
@@ -3127,11 +3001,11 @@ final class MainViewController: NSViewController,
         guard conflictPolicy != .replace else { return }
         switch kind {
         case .copy:
-            registerCreatedItemsUndo(result.createdURLs)
+            if let history = result.creationHistory { registerCreatedItemsUndo(history) }
         case .move:
-            registerMovesUndo(result.completedMoves.map {
+            registerMovesUndo(MovedItemsHistoryState(result.completedMoves.map {
                 (current: $0.destination, original: $0.source)
-            })
+            }, recorded: result.moveIdentities))
         }
     }
 
@@ -3141,9 +3015,7 @@ final class MainViewController: NSViewController,
     ) {
         guard let expectedChangeCount,
               NSPasteboard.general.changeCount == expectedChangeCount else { return }
-        let remaining = remainingSources.filter {
-            FileManager.default.fileExists(atPath: $0.path)
-        }
+        let remaining = remainingSources.filter(FileSystemService.entryExists)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         if !remaining.isEmpty {
@@ -3905,7 +3777,7 @@ final class MainViewController: NSViewController,
         do {
             let renamed = try fileSystem.rename(item.url, to: newName)
             if renamed.standardizedFileURL != item.url.standardizedFileURL {
-                registerMovesUndo([(current: renamed, original: item.url)])
+                registerMovesUndo(MovedItemsHistoryState([(current: renamed, original: item.url)]))
             }
             loadDirectory(selectURL: renamed)
         } catch {

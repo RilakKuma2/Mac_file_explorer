@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         InputDiagnostics.start()
+        _ = ServerConnectionManager.shared // Migrate saved addresses before showing any window.
         FolderAccessManager.shared.restoreAccess()
         let mainMenu = makeMainMenu()
         ShortcutRegistry.shared.resetDefinitions()
@@ -108,6 +109,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard FileOperationManager.hasPendingWrites else { return .terminateNow }
+        // Do not enter AppKit's termination run loop. Transfers may be paused
+        // and must remain interactive so the user can resume or cancel them.
+        let alert = NSAlert()
+        alert.messageText = L10n.text("Wait for file operations to finish before quitting.")
+        alert.addButton(withTitle: L10n.text("OK"))
+        alert.runModal()
+        return .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         windowCloseObservers.values.forEach(NotificationCenter.default.removeObserver)
@@ -117,7 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !ExplorerPreferences.openFinderDesktopFoldersInExplorer
+        !FileOperationManager.hasPendingWrites && !ExplorerPreferences.openFinderDesktopFoldersInExplorer
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

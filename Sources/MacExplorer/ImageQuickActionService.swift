@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 import Vision
 
 enum ImageQuickActionError: LocalizedError {
+    case multipleImages
     case cannotReadImage
     case cannotWriteImage
     case cannotCreatePDF
@@ -13,6 +14,7 @@ enum ImageQuickActionError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .multipleImages: return L10n.text("Rotating this image would discard additional pages or frames.")
         case .cannotReadImage: return L10n.text("The image could not be read.")
         case .cannotWriteImage: return L10n.text("The image could not be saved.")
         case .cannotCreatePDF: return L10n.text("The PDF could not be created.")
@@ -92,6 +94,7 @@ final class ImageQuickActionService {
             throw ImageQuickActionError.cannotReadImage
         }
 
+        guard CGImageSourceGetCount(source) == 1 else { throw ImageQuickActionError.multipleImages }
         let oriented = input.oriented(clockwise ? .right : .left)
         let normalized = oriented.transformed(by: CGAffineTransform(
             translationX: -oriented.extent.minX,

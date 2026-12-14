@@ -257,12 +257,10 @@ enum UpdateInstaller {
         let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
         let status = SecCodeCopySigningInformation(installedCode, flags, &information)
         let details = information as? [String: Any]
-        let signatureFlags = (details?[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
-        let isAdHoc = signatureFlags & SecCodeSignatureFlags.adhoc.rawValue != 0
-        if status != errSecSuccess || details?[kSecCodeInfoIdentifier as String] == nil || isAdHoc {
-            // A development build has no stable identity to compare against;
-            // the identifier and version checks above are all that apply.
-            return
+        guard status == errSecSuccess, details?[kSecCodeInfoIdentifier as String] != nil,
+              let flagsNumber = details?[kSecCodeInfoFlags as String] as? NSNumber,
+              flagsNumber.uint32Value & SecCodeSignatureFlags.adhoc.rawValue == 0 else {
+            throw mismatch
         }
 
         var requirement: SecRequirement?
@@ -413,7 +411,7 @@ final class AppUpdater: NSObject, NSMenuItemValidation {
     private var isInstalledApp: Bool { Bundle.main.bundleURL.pathExtension == "app" }
 
     private var hasActiveOperations: Bool {
-        FileOperationManager.shared.hasActiveOperations || ArchiveOperationManager.shared.hasActiveOperations
+        FileOperationManager.hasPendingWrites
     }
 
     var automaticallyChecksForUpdates: Bool {
@@ -601,6 +599,8 @@ final class AppUpdater: NSObject, NSMenuItemValidation {
         downloadRequest.setValue("MacExplorer/\(current)", forHTTPHeaderField: "User-Agent")
         try await download.start(downloadRequest)
         activeDownload = nil
+        progressWindow?.contentView?.subviews.compactMap { $0 as? NSButton }.forEach { $0.isEnabled = false }
+        setProgressText(L10n.text("Verifying update…"))
         progressIndicator?.isIndeterminate = true
         progressIndicator?.startAnimation(nil)
 
@@ -627,6 +627,10 @@ final class AppUpdater: NSObject, NSMenuItemValidation {
             }
         }.value
 
+        defer {
+            if !keepStaging { try? UpdateInstaller.run("/usr/bin/hdiutil", ["detach", mountPoint.path, "-force"]) }
+        }
+
         // A restart must not interrupt a copy, move, archive or queued undo.
         if hasActiveOperations {
             setProgressText(L10n.text("Waiting for file operations to finish…"))
@@ -644,10 +648,7 @@ final class AppUpdater: NSObject, NSMenuItemValidation {
         helper.standardInput = FileHandle.nullDevice
         helper.standardOutput = FileHandle.nullDevice
         helper.standardError = FileHandle.nullDevice
-        do { try helper.run() } catch {
-            try? UpdateInstaller.run("/usr/bin/hdiutil", ["detach", mountPoint.path, "-force"])
-            throw error
-        }
+        try helper.run()
         keepStaging = true
         closeProgress()
         NSApp.terminate(nil)
