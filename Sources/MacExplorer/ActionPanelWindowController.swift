@@ -5,7 +5,6 @@ private struct ExplorerActionEntry {
     let menuPath: String
     let shortcut: String
     let action: Selector
-    let target: AnyObject?
     let sender: NSMenuItem
 }
 
@@ -13,11 +12,11 @@ final class ActionPanelWindowController: NSWindowController, NSTableViewDataSour
     static let shared = ActionPanelWindowController()
 
     private let searchField = NSSearchField()
-    private let tableView = NSTableView()
+    let tableView = NSTableView()
     private var allActions: [ExplorerActionEntry] = []
     private var filteredActions: [ExplorerActionEntry] = []
 
-    private init() {
+    init() {
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 620, height: 430),
             styleMask: [.titled, .closable, .resizable, .utilityWindow],
@@ -35,9 +34,9 @@ final class ActionPanelWindowController: NSWindowController, NSTableViewDataSour
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func present() {
-        reloadActions()
         searchField.stringValue = ""
-        applyFilter()
+        guard let menu = NSApp.mainMenu else { return }
+        reloadActions(from: menu)
         window?.center()
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
@@ -101,17 +100,18 @@ final class ActionPanelWindowController: NSWindowController, NSTableViewDataSour
         return root
     }
 
-    private func reloadActions() {
+    func reloadActions(from mainMenu: NSMenu) {
         allActions.removeAll(keepingCapacity: true)
-        guard let mainMenu = NSApp.mainMenu else { return }
-        for item in mainMenu.items {
+        for item in mainMenu.items where !item.isHidden && item.isEnabled {
             guard let submenu = item.submenu else { continue }
             collect(menu: submenu, path: submenu.title)
         }
+        applyFilter()
     }
 
     private func collect(menu: NSMenu, path: String) {
-        for item in menu.items where !item.isSeparatorItem {
+        menu.update()
+        for item in menu.items where !item.isSeparatorItem && item.isEnabled && !item.isHidden {
             let nextPath = path.isEmpty ? item.title : path + " › " + item.title
             if let submenu = item.submenu {
                 collect(menu: submenu, path: nextPath)
@@ -123,7 +123,6 @@ final class ActionPanelWindowController: NSWindowController, NSTableViewDataSour
                     menuPath: path,
                     shortcut: shortcut,
                     action: action,
-                    target: item.target,
                     sender: item
                 ))
             }
@@ -139,7 +138,15 @@ final class ActionPanelWindowController: NSWindowController, NSTableViewDataSour
                 || $0.shortcut.localizedCaseInsensitiveContains(query)
         }
         tableView.reloadData()
-        if !filteredActions.isEmpty { tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
+        if filteredActions.isEmpty { tableView.deselectAll(nil) }
+        else { selectRow(0) }
+    }
+
+    private func selectRow(_ index: Int) {
+        guard !filteredActions.isEmpty else { return }
+        let row = min(max(0, index), filteredActions.count - 1)
+        tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        tableView.scrollRowToVisible(row)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { filteredActions.count }
@@ -188,13 +195,11 @@ final class ActionPanelWindowController: NSWindowController, NSTableViewDataSour
             return true
         }
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
-            guard !filteredActions.isEmpty else { return true }
-            tableView.selectRowIndexes(IndexSet(integer: min(filteredActions.count - 1, max(0, tableView.selectedRow + 1))), byExtendingSelection: false)
+            selectRow(tableView.selectedRow + 1)
             return true
         }
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
-            guard !filteredActions.isEmpty else { return true }
-            tableView.selectRowIndexes(IndexSet(integer: max(0, tableView.selectedRow - 1)), byExtendingSelection: false)
+            selectRow(tableView.selectedRow - 1)
             return true
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
@@ -207,9 +212,21 @@ final class ActionPanelWindowController: NSWindowController, NSTableViewDataSour
     @objc private func runSelectedAction(_ sender: Any?) {
         guard filteredActions.indices.contains(tableView.selectedRow) else { return }
         let entry = filteredActions[tableView.selectedRow]
-        close()
-        DispatchQueue.main.async {
-            NSApp.sendAction(entry.action, to: entry.target, from: entry.sender)
+        // Validate against the Explorer responder chain, not the panel’s search editor.
+        if window?.isKeyWindow == true { NSApp.mainWindow?.makeKey() }
+        let item = entry.sender
+        item.menu?.update()
+        guard item.menu != nil, item.isEnabled, !item.isHiddenOrHasHiddenAncestor,
+              item.action == entry.action,
+              let target = NSApp.target(forAction: entry.action, to: item.target, from: item) else {
+            if let menu = NSApp.mainMenu { reloadActions(from: menu) }
+            if window?.isVisible == true {
+                window?.makeKey()
+                window?.makeFirstResponder(searchField)
+            }
+            return
         }
+        close()
+        NSApp.sendAction(entry.action, to: target, from: item)
     }
 }

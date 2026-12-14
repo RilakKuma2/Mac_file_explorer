@@ -2,7 +2,8 @@ import AppKit
 
 /// Only format the rows visible in the sheet, even for very large batches.
 final class FilePreviewTable: NSScrollView, NSTableViewDataSource, NSTableViewDelegate {
-    private let table = NSTableView()
+    let table = NSTableView()
+    var selectionChanged: (() -> Void)?
     private var count = 0
     private var value: (Int, Int) -> String = { _, _ in "" }
 
@@ -33,6 +34,8 @@ final class FilePreviewTable: NSScrollView, NSTableViewDataSource, NSTableViewDe
         table.reloadData()
     }
 
+    func tableViewSelectionDidChange(_ notification: Notification) { selectionChanged?() }
+
     func numberOfRows(in tableView: NSTableView) -> Int { count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -43,6 +46,7 @@ final class FilePreviewTable: NSScrollView, NSTableViewDataSource, NSTableViewDe
         field.maximumNumberOfLines = 2
         field.font = .systemFont(ofSize: 12)
         field.stringValue = value(row, column)
+        field.alignment = .left
         field.toolTip = field.stringValue
         return field
     }

@@ -597,6 +597,10 @@
 "No changes" = "无更改";
 "Checking names…" = "正在检查名称…";
 "Enter a valid starting number." = "请输入有效的起始编号。";
+"Open Containing Folder" = "打开所在文件夹";
+"%d results including subfolders" = "%d 项结果 · 包括子文件夹";
+"Clear filter" = "清除筛选";
+"Showing %d of %d" = "显示 %1$d 项，共 %2$d 项";
 "Close" = "关闭";
 "Move" = "移动";
 "Skipped" = "已跳过";
@@ -605,3 +609,7 @@
 "%d completed" = "已完成 %d 项";
 "%d remaining" = "剩余 %d 项";
 "View remaining items" = "查看剩余项目";
+"Focus Other Pane" = "聚焦另一窗格";
+"Group" = "分组";
+"Copy All" = "全部复制";
+"Stop" = "停止";

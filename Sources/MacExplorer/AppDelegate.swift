@@ -310,6 +310,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         currentBrowser?.focusAddressBar(sender)
     }
 
+    @objc private func focusOtherPane(_ sender: Any?) {
+        currentContainer?.focusOtherPane()
+    }
+
     @objc private func focusSearch(_ sender: Any?) {
         currentBrowser?.focusSearch(sender)
     }
@@ -456,6 +460,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         registry.routeMenuShortcut(action: #selector(zoomIn(_:)), through: withBrowser { $0.zoomIn(nil) })
         registry.routeMenuShortcut(action: #selector(zoomOut(_:)), through: withBrowser { $0.zoomOut(nil) })
         registry.routeMenuShortcut(action: #selector(actualSize(_:)), through: withBrowser { $0.actualSize(nil) })
+        registry.routeMenuShortcut(action: #selector(focusOtherPane(_:))) { [weak self] in
+            self?.currentContainer?.focusOtherPane() ?? false
+        }
         registry.routeMenuShortcut(action: #selector(reopenClosedTab(_:))) { [weak self] in
             self?.currentContainer?.reopenClosedTab() == true
         }
@@ -734,6 +741,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         previewItem.target = self
         let splitItem = viewMenu.addItem(withTitle: L10n.text("Split View"), action: #selector(toggleSplitView(_:)), keyEquivalent: "\\")
         splitItem.target = self
+        let otherPane = viewMenu.addItem(withTitle: L10n.text("Focus Other Pane"),
+                                         action: #selector(focusOtherPane(_:)), keyEquivalent: "\\")
+        otherPane.keyEquivalentModifierMask = [.option, .command]
+        otherPane.target = self
         viewMenu.addItem(.separator())
         let zoomInItem = viewMenu.addItem(withTitle: L10n.text("Zoom In"), action: #selector(zoomIn(_:)), keyEquivalent: "+")
         zoomInItem.target = self
@@ -848,6 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if menuItem.action == #selector(reopenClosedTab(_:)) {
             return currentContainer != nil && RecentlyClosedTabStore.shared.canReopen
         }
+        if menuItem.action == #selector(focusOtherPane(_:)) { return isCurrentTabSplit }
         if menuItem.action == #selector(toggleSplitView(_:)) {
             menuItem.title = L10n.text(isCurrentTabSplit ? "Close Split View" : "Split View")
             return currentBrowser != nil

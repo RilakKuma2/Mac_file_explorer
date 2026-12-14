@@ -636,6 +636,10 @@
 "No changes" = "변경 사항 없음";
 "Checking names…" = "이름 확인 중…";
 "Enter a valid starting number." = "유효한 시작 번호를 입력하세요.";
+"Open Containing Folder" = "포함된 폴더 열기";
+"%d results including subfolders" = "결과 %d개 · 하위 폴더 포함";
+"Clear filter" = "필터 해제";
+"Showing %d of %d" = "전체 %2$d개 중 %1$d개 표시";
 "Close" = "닫기";
 "Move" = "이동";
 "Skipped" = "건너뜀";
@@ -644,3 +648,7 @@
 "%d completed" = "%d개 완료";
 "%d remaining" = "%d개 남음";
 "View remaining items" = "남은 항목 보기";
+"Focus Other Pane" = "다른 분할창에 초점 이동";
+"Group" = "그룹";
+"Copy All" = "전체 복사";
+"Stop" = "중단";

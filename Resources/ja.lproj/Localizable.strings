@@ -605,6 +605,10 @@
 "No changes" = "変更なし";
 "Checking names…" = "名前を確認中…";
 "Enter a valid starting number." = "有効な開始番号を入力してください。";
+"Open Containing Folder" = "含まれるフォルダを開く";
+"%d results including subfolders" = "結果 %d 件 · サブフォルダを含む";
+"Clear filter" = "フィルタを解除";
+"Showing %d of %d" = "%2$d 件中 %1$d 件を表示";
 "Close" = "閉じる";
 "Move" = "移動";
 "Skipped" = "スキップ";
@@ -613,3 +617,7 @@
 "%d completed" = "%d 件完了";
 "%d remaining" = "残り %d 件";
 "View remaining items" = "残りの項目を表示";
+"Focus Other Pane" = "もう一方のペインにフォーカス";
+"Group" = "グループ";
+"Copy All" = "すべてコピー";
+"Stop" = "停止";

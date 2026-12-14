@@ -393,6 +393,7 @@ final class FileCollectionItem: NSCollectionViewItem {
 }
 
 final class FileNameTableCell: NSTableCellView {
+    let locationLabel = NSTextField(labelWithString: "")
     var representedURL: URL?
     let tagDotsView = FinderTagDotsView()
     private var thumbnailRequest: ThumbnailRequestToken?

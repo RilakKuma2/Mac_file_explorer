@@ -18,26 +18,6 @@ enum FileReportPresenter {
         )
     }
 
-    static func comparison(_ report: FolderComparisonReport, left: URL, right: URL, in window: NSWindow?) {
-        present(
-            title: L10n.text("Folder Comparison"),
-            summary: report.summary,
-            output: "\(L10n.text("Left")): \(left.path)\n\(L10n.text("Right")): \(right.path)\n\n\(report.text)",
-            size: NSSize(width: 620, height: 300),
-            in: window
-        )
-    }
-
-    static func duplicates(_ report: DuplicateFinderReport, root: URL, in window: NSWindow?) {
-        present(
-            title: L10n.text("Duplicate Files"),
-            summary: report.summary,
-            output: "\(L10n.text("Location")): \(root.path)\n\(L10n.text("Scanned files")): \(report.scannedFileCount)\n\n\(report.text)",
-            size: NSSize(width: 620, height: 320),
-            in: window
-        )
-    }
-
     private static func present(title: String, summary: String, output: String, size: NSSize, in window: NSWindow?) {
         let textView = NSTextView(frame: NSRect(origin: .zero, size: size))
         textView.string = output

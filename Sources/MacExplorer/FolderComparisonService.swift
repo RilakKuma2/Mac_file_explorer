@@ -15,11 +15,13 @@ struct FolderComparisonReport {
         return unreadableCount == 0 ? counts : L10n.text("Incomplete comparison") + " · " + counts
     }
 
-    var text: String {
+    var text: String { formatted(limit: 2_000) }
+
+    func formatted(limit: Int) -> String {
         var lines: [String] = [summary, ""]
-        append(title: L10n.text("Only on left"), values: leftOnly, marker: "←", to: &lines)
-        append(title: L10n.text("Only on right"), values: rightOnly, marker: "→", to: &lines)
-        append(title: L10n.text("Different"), values: different, marker: "≠", to: &lines)
+        append(title: L10n.text("Only on left"), values: leftOnly, marker: "←", limit: limit, to: &lines)
+        append(title: L10n.text("Only on right"), values: rightOnly, marker: "→", limit: limit, to: &lines)
+        append(title: L10n.text("Different"), values: different, marker: "≠", limit: limit, to: &lines)
         if unreadableCount > 0 {
             lines.append(String(format: L10n.text("Could not compare %d items."), unreadableCount))
         } else if leftOnly.isEmpty && rightOnly.isEmpty && different.isEmpty {
@@ -28,12 +30,12 @@ struct FolderComparisonReport {
         return lines.joined(separator: "\n")
     }
 
-    private func append(title: String, values: [String], marker: String, to lines: inout [String]) {
+    private func append(title: String, values: [String], marker: String, limit: Int, to lines: inout [String]) {
         guard !values.isEmpty else { return }
         lines.append("\(title) (\(values.count))")
-        for value in values.prefix(2_000) { lines.append("\(marker)  \(value)") }
-        if values.count > 2_000 {
-            lines.append(String(format: L10n.text("…and %d more"), values.count - 2_000))
+        for value in values.prefix(limit) { lines.append("\(marker)  \(value)") }
+        if values.count > limit {
+            lines.append(String(format: L10n.text("…and %d more"), values.count - limit))
         }
         lines.append("")
     }

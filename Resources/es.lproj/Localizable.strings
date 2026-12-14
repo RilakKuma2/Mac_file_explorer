@@ -597,6 +597,10 @@
 "No changes" = "Sin cambios";
 "Checking names…" = "Comprobando nombres…";
 "Enter a valid starting number." = "Introduce un número inicial válido.";
+"Open Containing Folder" = "Abrir carpeta contenedora";
+"%d results including subfolders" = "%d resultados con subcarpetas";
+"Clear filter" = "Quitar filtro";
+"Showing %d of %d" = "Mostrando %d de %d";
 "Close" = "Cerrar";
 "Move" = "Mover";
 "Skipped" = "Omitido";
@@ -605,3 +609,7 @@
 "%d completed" = "%d completados";
 "%d remaining" = "%d pendientes";
 "View remaining items" = "Ver elementos pendientes";
+"Focus Other Pane" = "Enfocar el otro panel";
+"Group" = "Grupo";
+"Copy All" = "Copiar todo";
+"Stop" = "Detener";

@@ -30,6 +30,15 @@ enum FileFilterKind: Int, CaseIterable {
     case folders
     case images
     case documents
+
+    var title: String {
+        switch self {
+        case .all: return L10n.text("All items")
+        case .folders: return L10n.text("Folders")
+        case .images: return L10n.text("Images")
+        case .documents: return L10n.text("Documents")
+        }
+    }
 }
 
 enum FileListContentState: Equatable {
@@ -204,13 +213,98 @@ final class FileListViewController: NSViewController,
     private weak var renamingTableCell: FileNameTableCell?
     private weak var renamingRowView: FileTableRowView?
     private weak var renamingCollectionItem: FileCollectionItem?
+    private(set) var showsResultLocations = false
+    private var compactResultRows = false
+
+    func resultLocation(for item: FileItem) -> String {
+        let parent = item.url.deletingLastPathComponent().standardizedFileURL.path
+        let root = directoryURL.standardizedFileURL.path
+        if parent == root { return "." }
+        let prefix = root == "/" ? "/" : root + "/"
+        return parent.hasPrefix(prefix) ? String(parent.dropFirst(prefix.count)) : parent
+    }
+
+    private func resultCaption(for item: FileItem) -> String {
+        let name = displayName(for: item)
+        return showsResultLocations ? name + "\n" + resultLocation(for: item) : name
+    }
+
+    private func updateResultLayout() {
+        let compact = showsResultLocations && view.bounds.width < 600
+        let location = tableView.tableColumn(withIdentifier: .init("location"))
+        let hidden = !showsResultLocations || compact
+        if location?.isHidden != hidden { location?.isHidden = hidden }
+        guard compact != compactResultRows else { return }
+        compactResultRows = compact
+        tableView.rowHeight = compact ? 43 : (compactSpacing ? 22 : 29)
+        let visible = tableView.rows(in: tableView.visibleRect)
+        if visible.length > 0, renamingItem == nil {
+            tableView.reloadData(forRowIndexes: IndexSet(integersIn: visible.location..<NSMaxRange(visible)),
+                                 columnIndexes: IndexSet(integer: tableView.column(withIdentifier: .init("name"))))
+        }
+    }
+
     private var renamingItem: FileItem?
     private var renamingDisplayName = ""
     private var loadingOverlayWork: DispatchWorkItem?
 
     override func viewDidLayout() {
         super.viewDidLayout()
+        updateResultLayout()
         clampScrollPosition()
+    }
+
+    struct BrowsingPosition: Equatable {
+        let selection: Set<URL>
+        let origin: NSPoint
+        let firstPath: String?
+        let offset: CGFloat
+    }
+
+    func browsingPosition() -> BrowsingPosition {
+        let scroll = viewMode == .details ? tableScrollView : collectionScrollView
+        let origin = scroll.contentView.bounds.origin
+        var first: (path: String, y: CGFloat)?
+        if viewMode == .details {
+            let rows = tableView.rows(in: tableView.visibleRect)
+            if rows.location != NSNotFound, rows.location < tableRows.count {
+                for index in rows.location..<min(NSMaxRange(rows), tableRows.count) {
+                    if case let .item(item) = tableRows[index] {
+                        first = (item.pathKey, tableView.rect(ofRow: index).minY)
+                        break
+                    }
+                }
+            }
+        } else {
+            for cell in collectionView.visibleItems() {
+                guard let index = collectionView.indexPath(for: cell),
+                      let item = collectionItem(at: index),
+                      cell.view.frame.minY < (first?.y ?? .infinity) else { continue }
+                first = (item.pathKey, cell.view.frame.minY)
+            }
+        }
+        return BrowsingPosition(selection: Set(selectedItems.map(\.url)), origin: origin,
+                                firstPath: first?.path, offset: (first?.y ?? origin.y) - origin.y)
+    }
+
+    func restorePosition(_ position: BrowsingPosition) {
+        view.layoutSubtreeIfNeeded()
+        let scroll = viewMode == .details ? tableScrollView : collectionScrollView
+        let clip = scroll.contentView
+        var proposed = clip.bounds
+        proposed.origin = position.origin
+        if let path = position.firstPath {
+            if viewMode == .details, let row = tableRowByPath[path] {
+                proposed.origin.y = tableView.rect(ofRow: row).minY - position.offset
+            } else if viewMode == .icons, let index = collectionIndexPathByPath[path],
+                      let attrs = collectionView.collectionViewLayout?.layoutAttributesForItem(at: index) {
+                proposed.origin.y = attrs.frame.minY - position.offset
+            }
+        }
+        clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+        scroll.reflectScrolledClipView(clip)
+        clampScrollPosition()
+        synchronizeSelectionAnchorWithSelection()
     }
 
     private func clampScrollPosition() {
@@ -661,13 +755,14 @@ final class FileListViewController: NSViewController,
         preservingSelection urls: Set<URL> = [],
         emptyTitle: String? = nil,
         emptyDetail: String? = nil,
-        presorted: FileSortDescriptor? = nil
+        presorted: FileSortDescriptor? = nil,
+        showLocations: Bool = false
     ) {
         if renamingItem != nil {
             if directoryURL.standardizedFileURL == directory.standardizedFileURL {
                 pendingRenameRefresh = { [weak self] in
                     self?.display(items: items, in: directory, preservingSelection: urls,
-                                  emptyTitle: emptyTitle, emptyDetail: emptyDetail, presorted: presorted)
+                                  emptyTitle: emptyTitle, emptyDetail: emptyDetail, presorted: presorted, showLocations: showLocations)
                 }
                 return
             }
@@ -700,6 +795,8 @@ final class FileListViewController: NSViewController,
             selectionExtentURL = nil
             typeSelectionBuffer = ""
         }
+        showsResultLocations = showLocations
+        updateResultLayout()
         allItems = items
         automaticDateGroupingEnabled = FileDateGroupingPolicy.shouldEnable(for: items)
         applyFilter(preservingSelection: urls, presorted: presorted)
@@ -751,7 +848,7 @@ final class FileListViewController: NSViewController,
             setContentState(.content)
             return
         }
-        if !allItems.isEmpty || !filterText.isEmpty || kindFilter != .all {
+        if !allItems.isEmpty || !filterText.isEmpty {
             setContentState(.empty(
                 title: L10n.text("No items match the current filter."),
                 detail: L10n.text("Try a different name or filter.")
@@ -1065,7 +1162,7 @@ final class FileListViewController: NSViewController,
         case .details:
             compactSpacing = profile.compactSpacing
             zoomLevel = compactSpacing ? 0 : min(max(profile.zoomLevel, 0), 1)
-            tableView.rowHeight = compactSpacing ? 22 : 29
+            tableView.rowHeight = compactResultRows ? 43 : (compactSpacing ? 22 : 29)
         case .icons:
             compactSpacing = profile.compactSpacing
             zoomLevel = min(max(profile.zoomLevel, 2), 5)
@@ -1374,7 +1471,7 @@ final class FileListViewController: NSViewController,
 
         if viewMode == .details {
             compactSpacing = newLevel == 0
-            tableView.rowHeight = compactSpacing ? 22 : 29
+            tableView.rowHeight = compactResultRows ? 43 : (compactSpacing ? 22 : 29)
             tableView.reloadData()
         } else if let layout = collectionView.collectionViewLayout as? NSCollectionViewFlowLayout {
             let sizes: [(icon: CGFloat, item: NSSize)] = [
@@ -1414,7 +1511,7 @@ final class FileListViewController: NSViewController,
             collectionItem.configure(
                 item: item,
                 iconSize: iconSize,
-                displayName: displayName(for: item),
+                displayName: resultCaption(for: item),
                 desktopAppearance: usesDesktopAppearance,
                 isCut: isCut(item)
             )
@@ -2011,6 +2108,7 @@ final class FileListViewController: NSViewController,
     private func configureColumns() {
         let definitions: [(String, String, CGFloat, CGFloat)] = [
             ("name", L10n.text("Name"), 320, 80),
+            ("location", L10n.text("Location"), 210, 90),
             ("modified", L10n.text("Date modified"), 180, 95),
             ("kind", L10n.text("Type"), 170, 75),
             ("size", L10n.text("Size"), 110, 65)
@@ -2024,7 +2122,8 @@ final class FileListViewController: NSViewController,
             column.minWidth = minWidth
             column.maxWidth = 1_200
             column.resizingMask = .userResizingMask
-            column.sortDescriptorPrototype = NSSortDescriptor(key: identifier, ascending: true)
+            if identifier == "location" { column.isHidden = true }
+            else { column.sortDescriptorPrototype = NSSortDescriptor(key: identifier, ascending: true) }
             tableView.addTableColumn(column)
         }
 
@@ -2337,14 +2436,21 @@ final class FileListViewController: NSViewController,
             addItem(to: menu, title: L10n.text("Create Link") + "…", symbol: "link", action: #selector(MainViewController.createLink(_:)), enabled: true)
         }
 
+        if showsResultLocations, items.count == 1 {
+            addItem(to: menu, title: L10n.text("Open Containing Folder"), symbol: "folder",
+                    action: #selector(MainViewController.openContainingFolder(_:)), enabled: true)
+        }
         if items.count == 1, items[0].isDirectory, !items[0].isPackage {
             addItem(to: menu, title: L10n.text("Open in Other Pane"), symbol: "rectangle.split.2x1", action: #selector(MainViewController.openInOtherPane(_:)), enabled: true)
         }
 
-        if let browser = parent as? MainViewController, browser.canTransferToOtherPane {
+        if let folder = (parent as? MainViewController)?.otherPaneDestination {
             menu.addItem(.separator())
-            addItem(to: menu, title: L10n.text("Copy to Other Pane"), symbol: "arrow.right.doc.on.clipboard", action: #selector(MainViewController.copyToOtherPane(_:)), enabled: true)
-            addItem(to: menu, title: L10n.text("Move to Other Pane"), symbol: "arrow.right", action: #selector(MainViewController.moveToOtherPane(_:)), enabled: true)
+            let name = folder.lastPathComponent
+            addItem(to: menu, title: L10n.text("Copy to Other Pane") + " · " + name, symbol: "arrow.right.doc.on.clipboard", action: #selector(MainViewController.copyToOtherPane(_:)), enabled: true)
+            menu.items.last?.toolTip = folder.path
+            addItem(to: menu, title: L10n.text("Move to Other Pane") + " · " + name, symbol: "arrow.right", action: #selector(MainViewController.moveToOtherPane(_:)), enabled: true)
+            menu.items.last?.toolTip = folder.path
         }
 
         if items.contains(where: { !$0.isDirectory }) {
@@ -2518,6 +2624,8 @@ final class FileListViewController: NSViewController,
             // Match Explorer/Finder by exposing the unambiguous full location on hover.
             cell.toolTip = item.url.path
             cell.textField?.stringValue = displayName(for: item)
+            cell.locationLabel.isHidden = !compactResultRows
+            cell.locationLabel.stringValue = compactResultRows ? resultLocation(for: item) : ""
             cell.imageView?.image = FileIconProvider.shared.icon(for: item)
             cell.imageView?.imageScaling = .scaleProportionallyDown
             cell.tagDotsView.setColors(FinderTagPalette.colors(for: item))
@@ -2529,6 +2637,9 @@ final class FileListViewController: NSViewController,
         let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView) ?? makeTextCell(identifier: identifier)
         cell.alphaValue = isCut(item) ? 0.48 : 1
         switch identifier.rawValue {
+        case "location":
+            cell.textField?.stringValue = resultLocation(for: item)
+            cell.toolTip = item.url.deletingLastPathComponent().path
         case "modified": cell.textField?.stringValue = item.modifiedAt.map(dateFormatter.string(from:)) ?? "—"
         case "kind": cell.textField?.stringValue = item.kind
         case "size":
@@ -2574,7 +2685,18 @@ final class FileListViewController: NSViewController,
         label.translatesAutoresizingMaskIntoConstraints = false
         label.lineBreakMode = .byTruncatingMiddle
         cell.tagDotsView.translatesAutoresizingMaskIntoConstraints = false
-        let row = NSStackView(views: [icon, cell.tagDotsView, label])
+        let location = cell.locationLabel
+        location.font = .systemFont(ofSize: 11)
+        location.textColor = .secondaryLabelColor
+        location.lineBreakMode = .byTruncatingMiddle
+        location.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let labels = NSStackView(views: [label, location])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 1
+        labels.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.widthAnchor.constraint(equalTo: labels.widthAnchor).isActive = true
+        let row = NSStackView(views: [icon, cell.tagDotsView, labels])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -2657,7 +2779,7 @@ final class FileListViewController: NSViewController,
             fileItem.configure(
                 item: representedItem,
                 iconSize: iconSize,
-                displayName: displayName(for: representedItem),
+                displayName: resultCaption(for: representedItem),
                 desktopAppearance: usesDesktopAppearance,
                 isCut: isCut(representedItem)
             )

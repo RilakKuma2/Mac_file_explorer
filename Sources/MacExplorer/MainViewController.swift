@@ -38,6 +38,7 @@ private struct BrowserHistoryEntry: Equatable {
     var location: BrowserLocation
     var query = ""
     var selectionURLs: [URL] = []
+    var beforeSearch: FileListViewController.BrowsingPosition?
 }
 
 protocol MainViewControllerDelegate: AnyObject {
@@ -98,6 +99,9 @@ final class MainViewController: NSViewController,
     private let transferNotice = NSStackView()
     private let transferDetails = NSButton()
     private var transferSummary: TransferSummary?
+    private let filterStrip = NSStackView()
+    private let clearKindFilterButton = NSButton()
+    private let filterCount = NSTextField(labelWithString: "")
     private let moreButton = NSButton()
     private let splitButton = NSButton()
     private let diskUsageButton = NSButton()
@@ -110,6 +114,10 @@ final class MainViewController: NSViewController,
     private var showHiddenFiles = UserDefaults.standard.bool(forKey: "ExplorerShowHiddenFiles")
     private var detailsVisible = false
     private var forceSearchVisible = false
+    private var navigationHeight: NSLayoutConstraint!
+    private var searchInline: [NSLayoutConstraint] = []
+    private var searchBelow: [NSLayoutConstraint] = []
+    private var compactNavigation = false
     private var searchWorkItem: DispatchWorkItem?
     private var searchLoadToken: DirectoryMetadataLoadToken?
     private var searchGeneration = 0
@@ -130,8 +138,8 @@ final class MainViewController: NSViewController,
     private var tagMetadataLoadedPaths: Set<String> = []
     private var tagMetadataPendingPaths: Set<String> = []
     private var tagMetadataDesiredPaths: Set<String> = []
-    private var cancelDuplicateScan: (() -> Void)?
-    private var cancelComparison: (() -> Void)?
+    private let duplicateScan = ScanProgressView()
+    private let comparisonScan = ScanProgressView()
     private var cancelChecksum: (() -> Void)?
     private var tagResultToken: DirectoryMetadataLoadToken?
     private var tagQuery: NSMetadataQuery?
@@ -219,6 +227,8 @@ final class MainViewController: NSViewController,
     var canNavigateForward: Bool { historyIndex < history.count - 1 }
     var canNavigateUp: Bool { currentLocation.folderURL != nil && currentURL.path != "/" }
 
+    var otherPaneDestination: URL? { otherBrowser?.currentLocation.folderURL }
+
     var canTransferToOtherPane: Bool {
         otherBrowser?.currentLocation.folderURL != nil
     }
@@ -264,8 +274,6 @@ final class MainViewController: NSViewController,
     }
 
     deinit {
-        cancelDuplicateScan?()
-        cancelComparison?()
         cancelChecksum?()
         searchLoadToken?.cancel()
         navigationLoadToken?.cancel()
@@ -287,9 +295,12 @@ final class MainViewController: NSViewController,
         rootView.addSubview(rootStack)
 
         let navigationBar = makeNavigationBar()
+        navigationHeight = navigationBar.heightAnchor.constraint(equalToConstant: 44)
         let commandBar = makeCommandBar()
         rootStack.addArrangedSubview(commandBar)
         rootStack.addArrangedSubview(navigationBar)
+        rootStack.addArrangedSubview(duplicateScan)
+        rootStack.addArrangedSubview(comparisonScan)
         transferNotice.edgeInsets = .init(top: 2, left: 10, bottom: 2, right: 10)
         transferDetails.target = self
         transferDetails.action = #selector(showRemainingTransfers)
@@ -304,6 +315,21 @@ final class MainViewController: NSViewController,
         transferNotice.addArrangedSubview(dismiss)
         rootStack.addArrangedSubview(transferNotice)
         transferNotice.isHidden = true
+        filterStrip.orientation = .horizontal
+        filterStrip.edgeInsets = .init(top: 3, left: 10, bottom: 3, right: 10)
+        clearKindFilterButton.identifier = .init("clearKindFilter")
+        clearKindFilterButton.target = self
+        clearKindFilterButton.action = #selector(clearKindFilter)
+        clearKindFilterButton.bezelStyle = .rounded
+        clearKindFilterButton.toolTip = L10n.text("Clear filter")
+        filterStrip.addArrangedSubview(clearKindFilterButton)
+        filterCount.font = .systemFont(ofSize: 12)
+        filterCount.lineBreakMode = .byTruncatingTail
+        filterCount.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        filterCount.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        filterStrip.addArrangedSubview(filterCount)
+        rootStack.addArrangedSubview(filterStrip)
+        filterStrip.isHidden = true
         commandBar.isHidden = desktopPresentation
         navigationBar.isHidden = desktopPresentation
 
@@ -403,7 +429,7 @@ final class MainViewController: NSViewController,
             rootStack.topAnchor.constraint(equalTo: rootView.topAnchor),
             rootStack.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
             commandBar.heightAnchor.constraint(equalToConstant: 40),
-            navigationBar.heightAnchor.constraint(equalToConstant: 44),
+            navigationHeight,
             statusBar.heightAnchor.constraint(equalToConstant: 27)
         ])
 
@@ -490,7 +516,7 @@ final class MainViewController: NSViewController,
         forwardButton.isHidden = width < 250
         upButton.isHidden = width < 310
         refreshButton.isHidden = width < 370
-        searchField.isHidden = width < 520 && !forceSearchVisible
+        updateSearchLayout()
         // Keep Details available in a narrow split pane; lower-priority controls
         // collapse first.
         detailsButton.isHidden = false
@@ -507,6 +533,21 @@ final class MainViewController: NSViewController,
         cutButton.isHidden = width < 390
         copyButton.isHidden = width < 350
         pasteButton.isHidden = width < 310
+    }
+
+    private func updateSearchLayout() {
+        guard navigationHeight != nil, !desktopPresentation else { return }
+        let compact = view.bounds.width < 520
+        let show = !compact || forceSearchVisible || !searchField.stringValue.isEmpty ||
+            searchField.currentEditor() != nil
+        if compact != compactNavigation {
+            NSLayoutConstraint.deactivate(compact ? searchInline : searchBelow)
+            NSLayoutConstraint.activate(compact ? searchBelow : searchInline)
+            compactNavigation = compact
+        }
+        if searchField.isHidden == show { searchField.isHidden = !show }
+        let height: CGFloat = compact && show ? 80 : 44
+        if navigationHeight.constant != height { navigationHeight.constant = height }
     }
 
     private func makeNavigationBar() -> NSView {
@@ -535,28 +576,35 @@ final class MainViewController: NSViewController,
         searchField.delegate = self
         searchField.bezelStyle = .roundedBezel
         searchField.toolTip = L10n.text("Search by name or use filters such as ext:jpg, kind:image, tag:red, size:>100MB, and modified:week.")
-        searchField.setContentCompressionResistancePriority(.required, for: .horizontal)
-        searchField.setContentHuggingPriority(.required, for: .horizontal)
+        searchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         stack.addArrangedSubview(backButton)
         stack.addArrangedSubview(forwardButton)
         stack.addArrangedSubview(upButton)
         stack.addArrangedSubview(refreshButton)
         stack.addArrangedSubview(breadcrumbBar)
-        stack.addArrangedSubview(searchField)
-
+        container.addSubview(searchField)
         let proportionalSearchWidth = searchField.widthAnchor.constraint(equalTo: container.widthAnchor, multiplier: 0.22)
         proportionalSearchWidth.priority = .defaultHigh
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: container.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            breadcrumbBar.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
+        searchInline = [
+            stack.trailingAnchor.constraint(equalTo: searchField.leadingAnchor, constant: 4),
+            searchField.centerYAnchor.constraint(equalTo: stack.centerYAnchor),
             searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
             searchField.widthAnchor.constraint(lessThanOrEqualToConstant: 260),
-            proportionalSearchWidth,
+            proportionalSearchWidth
+        ]
+        searchBelow = [
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            searchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            searchField.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -5)
+        ]
+        NSLayoutConstraint.activate(searchInline + [
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stack.topAnchor.constraint(equalTo: container.topAnchor),
+            stack.heightAnchor.constraint(equalToConstant: 44),
+            breadcrumbBar.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
             breadcrumbBar.heightAnchor.constraint(equalToConstant: 32),
+            searchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
             searchField.heightAnchor.constraint(equalToConstant: 30)
         ])
         return container
@@ -878,7 +926,7 @@ final class MainViewController: NSViewController,
                       self.tagResultToken === token, self.currentLocation == .tag(tag) else { return }
                 let selection = self.isSearching ? preservingSelection : Set(self.fileListController.selectedItems.map(\.url))
                 self.fileListController.display(items: sorted, in: root, preservingSelection: selection,
-                    emptyTitle: L10n.text("No items have this tag."), presorted: order)
+                    emptyTitle: L10n.text("No items have this tag."), presorted: order, showLocations: true)
                 self.isSearching = query.isGathering
                 self.updateControls()
             }
@@ -1007,7 +1055,7 @@ final class MainViewController: NSViewController,
             if historyIndex < history.count - 1 {
                 history.removeSubrange((historyIndex + 1)..<history.count)
             }
-            if history.last?.location != location {
+            if history.last?.location != location || history.last?.query.isEmpty == false {
                 history.append(BrowserHistoryEntry(location: location))
                 historyIndex = history.count - 1
             }
@@ -1069,7 +1117,9 @@ final class MainViewController: NSViewController,
             beginRecursiveSearch(activeQuery)
             return
         }
-        let refreshesCurrentListing = requestedSelection.isEmpty && preservingSelection
+        let previous = history.indices.contains(historyIndex) ? history[historyIndex].beforeSearch : nil
+        let refreshesCurrentListing = requestedSelection.isEmpty && preservingSelection && previous == nil
+            && !fileListController.showsResultLocations
         let showHidden = showHiddenFiles
         directoryLoadGeneration += 1
         let generation = directoryLoadGeneration
@@ -1109,7 +1159,14 @@ final class MainViewController: NSViewController,
                 switch result {
                 case .success(let prepared):
                     var items = prepared.items
-                    if refreshesCurrentListing {
+                    if self.history.indices.contains(self.historyIndex) {
+                        self.history[self.historyIndex].beforeSearch = nil
+                    }
+                    if let previous, requestedSelection.isEmpty {
+                        self.fileListController.display(items: items, in: directory,
+                            preservingSelection: previous.selection, presorted: prepared.sort)
+                        self.fileListController.restorePosition(previous)
+                    } else if refreshesCurrentListing {
                         items = self.fileListController.carryingOverTagMetadata(items, in: directory)
                         if self.fileListController.isDisplaying(items, in: directory) {
                             // Nothing visible changed (attribute-only or already
@@ -1281,6 +1338,7 @@ final class MainViewController: NSViewController,
     }
 
     private func updateControls() {
+        updateSearchLayout()
         synchronizeCutAppearance()
         let folder = currentLocation.folderURL != nil
         let selectionCount = displaysFileItems ? fileListController.selectedItems.count : 0
@@ -1307,6 +1365,10 @@ final class MainViewController: NSViewController,
                 statusLabel.stringValue += " · " + byteFormatter.string(fromByteCount: available) + " " + L10n.text("available")
             }
         }
+        if folder && !searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            statusLabel.stringValue = String(format: L10n.text("%d results including subfolders"), itemCount)
+                + (selectionCount > 0 ? " · " + statusLabel.stringValue : "")
+        }
         if isSearching {
             statusLabel.stringValue += " · " + L10n.text("Searching") + "…"
         } else if searchIncomplete {
@@ -1328,6 +1390,16 @@ final class MainViewController: NSViewController,
         shareButton.isEnabled = selectionCount > 0
         trashButton.isEnabled = selectionCount > 0 && canRenameSelection
         sortButton.isEnabled = displaysFileItems && fileListController.isReadyForFolderCommands
+        let filter = fileListController.currentKindFilter
+        filterStrip.isHidden = desktopPresentation || !displaysFileItems || filter == .all
+        if !filterStrip.isHidden {
+            clearKindFilterButton.title = filter.title + "  ×"
+            clearKindFilterButton.setAccessibilityLabel(filter.title + " · " + L10n.text("Clear filter"))
+            let ready = fileListController.isReadyForFolderCommands
+            clearKindFilterButton.isEnabled = ready
+            filterCount.stringValue = ready ? String(format: L10n.text("Showing %d of %d"), itemCount,
+                                                      fileListController.allItems.count) : ""
+        }
         filterButton.isEnabled = displaysFileItems && fileListController.isReadyForFolderCommands
         newButton.isEnabled = canCreateItems
         pasteButton.isEnabled = canPasteItems
@@ -1698,11 +1770,8 @@ final class MainViewController: NSViewController,
     @objc private func showFilterMenu(_ sender: NSButton) {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        [(L10n.text("All items"), FileFilterKind.all),
-         (L10n.text("Folders"), FileFilterKind.folders),
-         (L10n.text("Images"), FileFilterKind.images),
-         (L10n.text("Documents"), FileFilterKind.documents)].forEach { title, filter in
-            let item = NSMenuItem(title: title, action: #selector(selectFilter(_:)), keyEquivalent: "")
+        FileFilterKind.allCases.forEach { filter in
+            let item = NSMenuItem(title: filter.title, action: #selector(selectFilter(_:)), keyEquivalent: "")
             item.tag = filter.rawValue
             item.target = self
             item.state = fileListController.currentKindFilter == filter ? .on : .off
@@ -1955,19 +2024,12 @@ final class MainViewController: NSViewController,
 
     @objc private func findDuplicateFiles(_ sender: Any?) {
         guard let root = currentLocation.folderURL else { return }
-        statusLabel.stringValue = L10n.text("Finding duplicate files") + "…"
         let includeHidden = showHiddenFiles
-        cancelDuplicateScan?()
-        let operation = Task.detached(priority: .userInitiated) {
-            DuplicateFinderService.find(in: root, showHidden: includeHidden)
-        }
-        cancelDuplicateScan = { operation.cancel() }
-        Task { @MainActor [weak self] in
-            let report = await operation.value
-            guard let self, !operation.isCancelled else { return }
-            self.cancelDuplicateScan = nil
-            self.updateControls()
-            FileReportPresenter.duplicates(report, root: root, in: self.view.window)
+        duplicateScan.run(title: L10n.text("Finding duplicate files") + " · " + root.path, work: {
+            ScanResults(DuplicateFinderService.find(in: root, showHidden: includeHidden), root: root)
+        }) { [weak self] results in
+            guard let owner = self?.view.window?.contentViewController as? ExplorerWindowViewController else { return }
+            ScanResultsWindowController.present(results, owner: owner)
         }
     }
 
@@ -1976,6 +2038,14 @@ final class MainViewController: NSViewController,
         view.layer?.borderWidth = 0
         splitButton.contentTintColor = isSplit ? .controlAccentColor : .labelColor
         splitButton.toolTip = L10n.text(isSplit ? "Close Split View" : "Split View")
+    }
+
+    func focusPaneContent() {
+        switch currentLocation {
+        case .folder, .tag: fileListController.focus()
+        case .home, .recents: homeController.focus()
+        case .network: networkController.focus()
+        }
     }
 
     func focusBrowserContent() {
@@ -1992,6 +2062,11 @@ final class MainViewController: NSViewController,
 
     @objc private func selectSortDirection(_ sender: NSMenuItem) {
         fileListController.setSort(ascending: sender.tag == 1)
+        updateControls()
+    }
+
+    @objc private func clearKindFilter() {
+        fileListController.setKindFilter(.all)
         updateControls()
     }
 
@@ -3026,20 +3101,13 @@ final class MainViewController: NSViewController,
     @objc func comparePanes(_ sender: Any?) {
         guard let windowController = view.window?.contentViewController as? ExplorerWindowViewController,
               let (left, right) = windowController.comparisonFolders else { return }
-        statusLabel.stringValue = L10n.text("Comparing folders") + "…"
-        cancelComparison?()
-        let operation = Task.detached(priority: .userInitiated) {
-            FolderComparisonService.compare(left: left, right: right)
-        }
-        cancelComparison = { operation.cancel() }
-        Task { @MainActor [weak self] in
-            let report = await operation.value
-            guard let self, !operation.isCancelled else { return }
-            self.cancelComparison = nil
-            self.updateControls()
-            guard let controller = self.view.window?.contentViewController as? ExplorerWindowViewController,
-                  let current = controller.comparisonFolders, current == (left, right) else { return }
-            FileReportPresenter.comparison(report, left: left, right: right, in: self.view.window)
+        let scope = L10n.text("Comparing folders") + " · " + left.path + " ↔ " + right.path
+        comparisonScan.run(title: scope, work: {
+            ScanResults(FolderComparisonService.compare(left: left, right: right), left: left, right: right)
+        }) { [weak windowController] results in
+            guard let owner = windowController, owner.view.window != nil,
+                  let current = owner.comparisonFolders, current == (left, right) else { return }
+            ScanResultsWindowController.present(results, owner: owner)
         }
     }
 
@@ -3070,6 +3138,11 @@ final class MainViewController: NSViewController,
         guard !urls.isEmpty else { return }
         let anchor = (sender as? NSButton) ?? moreButton
         NSSharingServicePicker(items: urls).show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    }
+
+    @objc func openContainingFolder(_ sender: Any?) {
+        guard fileListController.selectedItems.count == 1, let file = fileListController.selectedItems.first?.url else { return }
+        navigate(to: file.deletingLastPathComponent(), selectURL: file)
     }
 
     @objc func showInFinder(_ sender: Any?) {
@@ -3192,8 +3265,8 @@ final class MainViewController: NSViewController,
     @objc func focusAddressBar(_ sender: Any?) { breadcrumbBar.beginEditing() }
     @objc func focusSearch(_ sender: Any?) {
         forceSearchVisible = true
-        searchField.isHidden = false
-        view.needsLayout = true
+        updateSearchLayout()
+        view.layoutSubtreeIfNeeded()
         view.window?.makeFirstResponder(searchField)
     }
 
@@ -3348,6 +3421,11 @@ final class MainViewController: NSViewController,
             return
         }
 
+        if history.indices.contains(historyIndex), history[historyIndex].beforeSearch == nil,
+           fileListController.isReadyForFolderCommands, !fileListController.showsResultLocations,
+           fileListController.directoryURL.standardizedFileURL == currentURL.standardizedFileURL {
+            history[historyIndex].beforeSearch = fileListController.browsingPosition()
+        }
         directoryLoadGeneration += 1
         directoryLoadInProgressPath = nil
         pendingDirectoryReload = false
@@ -3407,7 +3485,7 @@ final class MainViewController: NSViewController,
                     in: rootURL,
                     emptyTitle: report.incomplete ? L10n.text("Incomplete scan") : L10n.text("No items match your search."),
                     emptyDetail: L10n.text("Try a different name or filter."),
-                    presorted: order
+                    presorted: order, showLocations: true
                 )
                 if let pending = self.pendingDirectorySelection,
                    pending.directory.standardizedFileURL == rootURL.standardizedFileURL {

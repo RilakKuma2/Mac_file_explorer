@@ -75,6 +75,16 @@ struct FileItem: Hashable {
         return UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
     }
 
+    // Recognize common office formats even without an application registering a UTType.
+    static let documentExtensions: Set<String> = [
+        "txt", "rtf", "pdf", "doc", "docx", "pages", "md", "csv", "xls", "xlsx",
+        "hwp", "hwpx", "ppt", "pptx", "key", "numbers", "odt", "ods", "odp"
+    ]
+
+    var isDocument: Bool {
+        (!isDirectory || isPackage) && Self.documentExtensions.contains(url.pathExtension.lowercased())
+    }
+
     var isExtractableArchive: Bool {
         ArchiveService.canExtract(url)
     }

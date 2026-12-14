@@ -401,6 +401,11 @@ final class ExplorerWindowViewController: NSViewController,
         min(proposedMaximumPosition, max(0, splitView.bounds.width - 160 - splitView.dividerThickness))
     }
 
+    func revealInNewTab(_ file: URL) {
+        addTab(at: file.deletingLastPathComponent())
+        currentBrowser?.selectRevealedFiles([file])
+    }
+
     func addTab(at url: URL? = nil) {
         let tab = addBrowser(initialURL: url, select: false)
         selectTab(tab)
@@ -442,6 +447,15 @@ final class ExplorerWindowViewController: NSViewController,
         } else {
             selectTab(reopened)
         }
+        return true
+    }
+
+    @discardableResult
+    func focusOtherPane() -> Bool {
+        guard let source = currentBrowser, let other = otherBrowser(than: source),
+              let tab = tab(containing: other) else { return false }
+        activateTab(tab, updateInterface: true)
+        other.focusPaneContent()
         return true
     }
 

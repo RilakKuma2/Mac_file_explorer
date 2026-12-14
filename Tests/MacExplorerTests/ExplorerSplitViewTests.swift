@@ -226,3 +226,29 @@ struct ExplorerSplitViewTests {
         #expect(abs(sidebarSplit.arrangedSubviews[0].frame.width - 450) < 2)
     }
 }
+
+extension ExplorerSplitViewTests {
+    @Test func switchPaneKeepsSelection() throws {
+        let (window, controller) = fixture()
+        defer { window.contentViewController = nil }
+        let right = try #require(controller.currentBrowser)
+        let left = try #require(controller.otherBrowser(than: right))
+        for (index, browser) in [left, right].enumerated() {
+            let list = try #require(browser.children.compactMap { $0 as? FileListViewController }.first)
+            let url = browser.currentURL.appendingPathComponent("pane-\(index)")
+            list.display(items: [FileItem(url: url, resourceValues: URLResourceValues())], in: browser.currentURL)
+            list.select(url: url)
+        }
+        right.focusPaneContent()
+        #expect(controller.focusOtherPane())
+        #expect(controller.currentBrowser === left)
+        #expect(controller.focusOtherPane())
+        #expect(controller.currentBrowser === right)
+        for (index, browser) in [left, right].enumerated() {
+            let list = try #require(browser.children.compactMap { $0 as? FileListViewController }.first)
+            #expect(list.selectedItems.first?.url.lastPathComponent == "pane-\(index)")
+        }
+        controller.toggleSplitView()
+        #expect(!controller.focusOtherPane())
+    }
+}

@@ -597,6 +597,10 @@
 "No changes" = "沒有變更";
 "Checking names…" = "正在檢查名稱…";
 "Enter a valid starting number." = "請輸入有效的起始編號。";
+"Open Containing Folder" = "打開所在檔案夾";
+"%d results including subfolders" = "%d 筆結果 · 包含子檔案夾";
+"Clear filter" = "清除過濾條件";
+"Showing %d of %d" = "顯示 %1$d 項，共 %2$d 項";
 "Close" = "關閉";
 "Move" = "移動";
 "Skipped" = "已略過";
@@ -605,3 +609,7 @@
 "%d completed" = "已完成 %d 項";
 "%d remaining" = "剩餘 %d 項";
 "View remaining items" = "顯示剩餘項目";
+"Focus Other Pane" = "切換至另一個窗格";
+"Group" = "群組";
+"Copy All" = "全部拷貝";
+"Stop" = "停止";

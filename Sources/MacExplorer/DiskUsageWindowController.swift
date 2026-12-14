@@ -761,7 +761,7 @@ final class DiskTreemapView: NSView {
             hue = 0.08
         } else if ["zip", "7z", "rar", "tar", "gz", "dmg", "pkg"].contains(ext) {
             hue = 0.12
-        } else if ["pdf", "doc", "docx", "txt", "rtf", "pages"].contains(ext) {
+        } else if FileItem.documentExtensions.contains(ext) {
             hue = 0.61
         } else {
             hue = CGFloat(abs(ext.hashValue % 100)) / 100

@@ -23,7 +23,7 @@ struct FileListQuery {
             case .images:
                 matchesKind = item.isImage
             case .documents:
-                matchesKind = ["txt", "rtf", "pdf", "doc", "docx", "pages", "md", "csv", "xls", "xlsx"].contains(item.url.pathExtension.lowercased())
+                matchesKind = item.isDocument
             }
             return matchesText && matchesKind
         }
