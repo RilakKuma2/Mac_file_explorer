@@ -91,6 +91,7 @@ final class FileCollectionView: NSCollectionView {
     var onShiftClick: ((IndexPath, Bool) -> Bool)?
     var onSelectionAnchorChanged: ((IndexPath) -> Void)?
 
+    private var pendingSingleClick: IndexPath?
     private var marqueeRect: NSRect? {
         didSet {
             if let oldValue { setNeedsDisplay(oldValue.insetBy(dx: -2, dy: -2)) }
@@ -114,13 +115,18 @@ final class FileCollectionView: NSCollectionView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        pendingSingleClick = nil
         let clickedPath = indexPathForItem(at: point)
         if let clickedPath {
             if event.modifierFlags.contains(.shift),
                onShiftClick?(clickedPath, event.modifierFlags.contains(.command)) == true {
                 return
             }
-            collapseMultipleSelectionForPlainClick(at: clickedPath, modifiers: event.modifierFlags)
+            // Keep every selected item available to AppKit until the gesture is resolved.
+            if event.clickCount == 1, event.modifierFlags.intersection([.command, .shift, .control]).isEmpty,
+               selectionIndexPaths.count > 1, selectionIndexPaths.contains(clickedPath) {
+                pendingSingleClick = clickedPath
+            }
             super.mouseDown(with: event)
             if !event.modifierFlags.contains(.shift) {
                 onSelectionAnchorChanged?(clickedPath)
@@ -132,13 +138,18 @@ final class FileCollectionView: NSCollectionView {
         performLiveMarqueeSelection(startingAt: point, event: event)
     }
 
-    func collapseMultipleSelectionForPlainClick(at indexPath: IndexPath, modifiers: NSEvent.ModifierFlags) {
-        let selectionModifiers: NSEvent.ModifierFlags = [.command, .shift, .control]
-        guard selectionIndexPaths.count > 1,
-              selectionIndexPaths.contains(indexPath),
-              modifiers.intersection(selectionModifiers).isEmpty else { return }
-        // Avoid NSCollectionView's mouse-up delay after marquee selection.
-        selectionIndexPaths = [indexPath]
+    override func mouseDragged(with event: NSEvent) {
+        pendingSingleClick = nil
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let clicked = pendingSingleClick
+        pendingSingleClick = nil
+        super.mouseUp(with: event)
+        guard let clicked, selectionIndexPaths.count > 1, selectionIndexPaths.contains(clicked),
+              indexPathForItem(at: convert(event.locationInWindow, from: nil)) == clicked else { return }
+        selectionIndexPaths = [clicked]
     }
 
     override func draw(_ dirtyRect: NSRect) {

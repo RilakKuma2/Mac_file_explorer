@@ -75,6 +75,29 @@ struct ExplorerSplitViewTests {
             .first { $0.identifier?.rawValue == "browserPaneSplit" })
     }
 
+    @Test("The transparent title bar leaves tab close buttons clickable in both panes")
+    func tabCloseHitTesting() throws {
+        let (window, controller) = fixture()
+        defer { window.contentViewController = nil }
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        controller.addTab(at: FileManager.default.temporaryDirectory)
+        window.layoutIfNeeded()
+        let frameView = try #require(window.contentView?.superview)
+        for (side, count) in [("left", 1), ("right", 2)] {
+            let strip = try bar(side, in: controller)
+            let buttons = descendants(strip).compactMap { $0 as? NSButton }.filter {
+                $0.action == NSSelectorFromString("closeTab:")
+            }
+            #expect(buttons.count == count)
+            for close in buttons {
+                let center = NSPoint(x: close.bounds.midX, y: close.bounds.midY)
+                let point = close.convert(center, to: frameView.superview)
+                #expect(frameView.hitTest(point) === close)
+            }
+        }
+    }
+
     @Test("Each pane owns its tabs and plus button; closing replaces only that pane")
     func independentTabs() throws {
         let (window, controller) = fixture()

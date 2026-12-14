@@ -860,6 +860,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return currentContainer != nil && RecentlyClosedTabStore.shared.canReopen
         }
         if menuItem.action == #selector(focusOtherPane(_:)) { return isCurrentTabSplit }
+        if menuItem.action == #selector(zoomIn(_:)) || menuItem.action == #selector(zoomOut(_:))
+            || menuItem.action == #selector(actualSize(_:)) {
+            return currentBrowser?.displaysFileItems == true
+        }
         if menuItem.action == #selector(toggleSplitView(_:)) {
             menuItem.title = L10n.text(isCurrentTabSplit ? "Close Split View" : "Split View")
             return currentBrowser != nil

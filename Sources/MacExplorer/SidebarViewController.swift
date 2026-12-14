@@ -292,6 +292,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private var isRegisteredForSidebarRefresh = false
     private var ejectingVolumes = Set<URL>()
 
+    var favoriteFolders: [(title: String, url: URL)] {
+        (favoritesRootNode?.children ?? []).compactMap { node in
+            guard let url = node.location?.folderURL else { return nil }
+            return (node.title, url)
+        }
+    }
+
     override func loadView() {
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -360,7 +367,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         outlineView.deselectAll(nil)
     }
 
-    fileprivate func applySidebarSnapshot(_ snapshot: SidebarContentSnapshot) {
+    func applySidebarSnapshot(_ snapshot: SidebarContentSnapshot) {
         precondition(Thread.isMainThread)
         let wasSuppressed = suppressSelectionCallback
         suppressSelectionCallback = true
@@ -625,7 +632,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         labelToEdge.isActive = true
 
         NSLayoutConstraint.activate([
-            eject.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -5),
+            eject.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -12),
             eject.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
             eject.widthAnchor.constraint(equalToConstant: 24),
             eject.heightAnchor.constraint(equalToConstant: 24),

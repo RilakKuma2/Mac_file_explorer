@@ -18,6 +18,7 @@ final class NetworkViewController: NSViewController {
     weak var delegate: NetworkViewControllerDelegate?
 
     private let contentStack = NSStackView()
+    private var actionRows: [NSStackView] = []
     private var mountedVolumes: [URL] = []
     private var savedServers: [String] = []
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -52,7 +53,7 @@ final class NetworkViewController: NSViewController {
         contentStack.orientation = .vertical
         contentStack.alignment = .leading
         contentStack.spacing = 14
-        contentStack.edgeInsets = NSEdgeInsets(top: 28, left: 32, bottom: 32, right: 32)
+        contentStack.edgeInsets = NSEdgeInsets(top: 28, left: 16, bottom: 32, right: 16)
         document.addSubview(contentStack)
         scrollView.documentView = document
 
@@ -68,6 +69,51 @@ final class NetworkViewController: NSViewController {
         observeMounts()
         refreshSavedServers()
         render(isLoading: false)
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        updateActionRows()
+    }
+
+    private func updateActionRows() {
+        // The document frame can still reflect the previous size during a resize.
+        let available = view.bounds.width - contentStack.edgeInsets.left - contentStack.edgeInsets.right
+            - NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+        guard available > 0 else { return }
+        for label in contentStack.arrangedSubviews.compactMap({ $0 as? NSTextField }) where label.cell?.wraps == true {
+            let width = min(650, available)
+            if label.preferredMaxLayoutWidth != width { label.preferredMaxLayoutWidth = width }
+        }
+        for row in actionRows {
+            let controls = row.arrangedSubviews
+            let required = controls.reduce(CGFloat.zero) { $0 + $1.intrinsicContentSize.width }
+                + CGFloat(controls.count - 1) * row.spacing
+            let compact = required > available
+            let orientation: NSUserInterfaceLayoutOrientation = compact ? .vertical : .horizontal
+            if row.orientation != orientation {
+                row.orientation = orientation
+                row.alignment = compact ? .leading : .centerY
+            }
+        }
+    }
+
+    private func addActionRow(_ controls: [NSView]) {
+        let row = NSStackView(views: controls)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        for control in controls {
+            control.widthAnchor.constraint(lessThanOrEqualTo: row.widthAnchor).isActive = true
+            if let button = control as? NSButton {
+                button.lineBreakMode = .byTruncatingTail
+                button.toolTip = button.toolTip ?? button.title
+            }
+        }
+        contentStack.addArrangedSubview(row)
+        row.widthAnchor.constraint(lessThanOrEqualTo: contentStack.widthAnchor,
+                                   constant: -contentStack.edgeInsets.left - contentStack.edgeInsets.right).isActive = true
+        actionRows.append(row)
     }
 
     func setFilter(_ text: String) {
@@ -93,18 +139,21 @@ final class NetworkViewController: NSViewController {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isScanningVolumes = false
-                self.mountedVolumes = volumes.filter { url in
-                    self.filterText.isEmpty
-                        || url.lastPathComponent.localizedCaseInsensitiveContains(self.filterText)
-                }
-                self.refreshSavedServers()
-                self.render(isLoading: false)
+                self.displayMountedVolumes(volumes)
                 if self.needsVolumeRescan {
                     self.needsVolumeRescan = false
                     self.reload()
                 }
             }
         }
+    }
+
+    func displayMountedVolumes(_ volumes: [URL]) {
+        mountedVolumes = volumes.filter { url in
+            filterText.isEmpty || url.lastPathComponent.localizedCaseInsensitiveContains(filterText)
+        }
+        refreshSavedServers()
+        render(isLoading: false)
     }
 
     private func refreshSavedServers() {
@@ -115,6 +164,7 @@ final class NetworkViewController: NSViewController {
 
     private func render(isLoading: Bool) {
         guard isViewLoaded else { return }
+        actionRows.removeAll()
         contentStack.arrangedSubviews.forEach {
             contentStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
@@ -129,17 +179,12 @@ final class NetworkViewController: NSViewController {
         description.preferredMaxLayoutWidth = 650
         contentStack.addArrangedSubview(description)
 
-        let buttons = NSStackView()
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
         let connect = NetworkFocusableButton(title: L10n.text("Connect to Server") + "…", target: self, action: #selector(connectToServer(_:)))
         connect.image = NSImage(systemSymbolName: "network.badge.shield.half.filled", accessibilityDescription: nil)
         connect.imagePosition = .imageLeading
         connect.setAccessibilityLabel(L10n.text("Connect to Server"))
-        buttons.addArrangedSubview(connect)
         let finder = NetworkFocusableButton(title: L10n.text("Browse Network in Finder"), target: self, action: #selector(browseInFinder(_:)))
-        buttons.addArrangedSubview(finder)
-        contentStack.addArrangedSubview(buttons)
+        addActionRow([connect, finder])
 
         contentStack.addArrangedSubview(sectionHeading(L10n.text("Connected servers")))
 
@@ -167,23 +212,17 @@ final class NetworkViewController: NSViewController {
                     action: #selector(disconnectVolume(_:)),
                     tag: index
                 )
-                contentStack.addArrangedSubview(serverRow(primary: open, actions: [disconnect]))
+                addActionRow([open, disconnect])
             }
         }
 
-        let savedHeader = NSStackView()
-        savedHeader.orientation = .horizontal
-        savedHeader.alignment = .centerY
-        savedHeader.spacing = 8
-        savedHeader.addArrangedSubview(sectionHeading(L10n.text("Saved servers")))
         let add = compactButton(
             title: L10n.text("Add Server"),
             symbol: "plus",
             action: #selector(addSavedServer(_:)),
             tag: 0
         )
-        savedHeader.addArrangedSubview(add)
-        contentStack.addArrangedSubview(savedHeader)
+        addActionRow([sectionHeading(L10n.text("Saved servers")), add])
 
         if savedServers.isEmpty {
             let empty = NSTextField(wrappingLabelWithString: L10n.text("No saved servers. Add one for quick access later."))
@@ -209,9 +248,10 @@ final class NetworkViewController: NSViewController {
                     action: #selector(removeSavedServer(_:)),
                     tag: index
                 )
-                contentStack.addArrangedSubview(serverRow(primary: connect, actions: [edit, remove]))
+                addActionRow([connect, edit, remove])
             }
         }
+        updateActionRows()
     }
 
     private func sectionHeading(_ title: String) -> NSTextField {
@@ -253,18 +293,6 @@ final class NetworkViewController: NSViewController {
             if let button = firstEnabledButton(in: subview) { return button }
         }
         return nil
-    }
-
-    private func serverRow(primary: NSButton, actions: [NSButton]) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        row.addArrangedSubview(primary)
-        actions.forEach(row.addArrangedSubview)
-        primary.widthAnchor.constraint(greaterThanOrEqualToConstant: 220).isActive = true
-        row.heightAnchor.constraint(equalToConstant: 38).isActive = true
-        return row
     }
 
     private static func loadMountedNetworkVolumes() -> [URL] {

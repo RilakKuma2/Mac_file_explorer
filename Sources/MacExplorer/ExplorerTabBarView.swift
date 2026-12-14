@@ -159,6 +159,9 @@ final class ExplorerTabBarView: NSView {
         registerForDraggedTypes([explorerTabPasteboardType])
 
         tabScrollView.translatesAutoresizingMaskIntoConstraints = false
+        // The tabs occupy the transparent title bar. An automatic top inset
+        // makes the scroll view intercept clicks on the visible tab controls.
+        tabScrollView.automaticallyAdjustsContentInsets = false
         tabScrollView.borderType = .noBorder
         tabScrollView.drawsBackground = false
         tabScrollView.hasHorizontalScroller = true

@@ -93,12 +93,14 @@ private final class ExplorerPaneHostView: NSView {
 
 /// Stable split-view children keep the divider position when a pane changes tabs.
 private final class ExplorerPaneSlotView: NSView {
+    static let minimumWidth: CGFloat = 160
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.masksToBounds = true
-        let minimum = widthAnchor.constraint(greaterThanOrEqualToConstant: 160)
+        let minimum = widthAnchor.constraint(greaterThanOrEqualToConstant: Self.minimumWidth)
         minimum.priority = .defaultHigh
         minimum.isActive = true
     }
@@ -390,15 +392,26 @@ final class ExplorerWindowViewController: NSViewController,
 
     func splitViewDidResizeSubviews(_ notification: Notification) {
         guard notification.object as? NSSplitView === paneSplitView else { return }
+        // AppKit consults the divider limits for drags, but a window resize
+        // scales both widths proportionally and can bypass those limits.
+        let available = paneSplitView.bounds.width - paneSplitView.dividerThickness
+        let minimum = ExplorerPaneSlotView.minimumWidth
+        if paneSplitView.arrangedSubviews.count == 2, available >= 2 * minimum {
+            let left = leftPaneSlot.frame.width
+            let clamped = min(max(left, minimum), available - minimum)
+            if abs(left - clamped) > 0.5 {
+                paneSplitView.setPosition(clamped, ofDividerAt: 0)
+            }
+        }
         layoutTabBars()
     }
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        max(proposedMinimumPosition, min(160, splitView.bounds.width / 2))
+        max(proposedMinimumPosition, min(ExplorerPaneSlotView.minimumWidth, splitView.bounds.width / 2))
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        min(proposedMaximumPosition, max(0, splitView.bounds.width - 160 - splitView.dividerThickness))
+        min(proposedMaximumPosition, max(0, splitView.bounds.width - ExplorerPaneSlotView.minimumWidth - splitView.dividerThickness))
     }
 
     func revealInNewTab(_ file: URL) {

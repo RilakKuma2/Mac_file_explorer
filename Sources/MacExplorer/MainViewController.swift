@@ -144,7 +144,8 @@ final class MainViewController: NSViewController,
     private var tagResultToken: DirectoryMetadataLoadToken?
     private var tagQuery: NSMetadataQuery?
     private var tagQueryObservers: [NSObjectProtocol] = []
-    private var sidebarWidthInitialized = false
+    private static let minimumSidebarWidth: CGFloat = 112
+    private static let minimumContentWidth: CGFloat = 195
     private var sidebarRequestedVisible = true
     private var sidebarContainerWidth: CGFloat = 0
     private var isRestoringSidebarWidth = false
@@ -172,7 +173,7 @@ final class MainViewController: NSViewController,
         currentLocation.folderURL ?? FileManager.default.homeDirectoryForCurrentUser
     }
 
-    private var displaysFileItems: Bool {
+    var displaysFileItems: Bool {
         switch currentLocation {
         case .folder, .tag: return true
         case .home, .recents, .network: return false
@@ -494,7 +495,6 @@ final class MainViewController: NSViewController,
             view.window?.makeFirstResponder(view)
             return
         }
-        initializeSidebarWidthIfNeeded()
         if displaysFileItems {
             fileListController.focus()
         } else {
@@ -505,13 +505,8 @@ final class MainViewController: NSViewController,
     override func viewDidLayout() {
         super.viewDidLayout()
         guard !desktopPresentation else { return }
-        if mainSplit.bounds.width > 0 {
-            initializeSidebarWidthIfNeeded()
-            if abs(sidebarContainerWidth - mainSplit.bounds.width) > 0.5 {
-                sidebarContainerWidth = mainSplit.bounds.width
-                restoreSidebarWidth()
-            }
-        }
+        updateSidebarLayout()
+        updateZoomControls()
         let width = view.bounds.width
         forwardButton.isHidden = width < 250
         upButton.isHidden = width < 310
@@ -692,15 +687,12 @@ final class MainViewController: NSViewController,
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
-        effect.addSubview(statusLabel)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         configureNavigationButton(zoomOutButton, symbol: "minus", description: L10n.text("Zoom Out"), action: #selector(zoomOut(_:)))
         configureNavigationButton(zoomInButton, symbol: "plus", description: L10n.text("Zoom In"), action: #selector(zoomIn(_:)))
-        zoomOutButton.translatesAutoresizingMaskIntoConstraints = false
-        zoomInButton.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(zoomOutButton)
-        effect.addSubview(zoomInButton)
-
         zoomSlider.translatesAutoresizingMaskIntoConstraints = false
         zoomSlider.minValue = 0
         zoomSlider.maxValue = 5
@@ -711,20 +703,31 @@ final class MainViewController: NSViewController,
         zoomSlider.target = self
         zoomSlider.action = #selector(changeZoomFromSlider(_:))
         zoomSlider.toolTip = L10n.text("Change view size")
-        effect.addSubview(zoomSlider)
+        let stack = NSStackView(views: [statusLabel, zoomOutButton, zoomSlider, zoomInButton])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.distribution = .fill
+        stack.spacing = 2
+        effect.addSubview(stack)
         NSLayoutConstraint.activate([
-            statusLabel.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 11),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: zoomOutButton.leadingAnchor, constant: -10),
-            statusLabel.centerYAnchor.constraint(equalTo: effect.centerYAnchor),
-            zoomOutButton.centerYAnchor.constraint(equalTo: effect.centerYAnchor),
-            zoomSlider.leadingAnchor.constraint(equalTo: zoomOutButton.trailingAnchor, constant: 2),
-            zoomSlider.centerYAnchor.constraint(equalTo: effect.centerYAnchor),
-            zoomSlider.widthAnchor.constraint(equalToConstant: 105),
-            zoomInButton.leadingAnchor.constraint(equalTo: zoomSlider.trailingAnchor, constant: 2),
-            zoomInButton.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -8),
-            zoomInButton.centerYAnchor.constraint(equalTo: effect.centerYAnchor)
+            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 11),
+            stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -20),
+            stack.centerYAnchor.constraint(equalTo: effect.centerYAnchor),
+            zoomSlider.widthAnchor.constraint(equalToConstant: 105)
         ])
         return effect
+    }
+
+    private func updateZoomControls() {
+        let visible = displaysFileItems && !desktopPresentation
+        zoomOutButton.isHidden = !visible
+        zoomInButton.isHidden = !visible
+        zoomSlider.isHidden = !visible || (statusBarView?.bounds.width ?? 0) < 245
+        let level = Double(fileListController.zoomLevel)
+        zoomOutButton.isEnabled = visible && level > zoomSlider.minValue
+        zoomInButton.isEnabled = visible && level < zoomSlider.maxValue
+        zoomSlider.doubleValue = level
     }
 
     private func configureNavigationButton(_ button: NSButton, symbol: String, description: String, action: Selector) {
@@ -1411,7 +1414,7 @@ final class MainViewController: NSViewController,
         detailsButton.contentTintColor = detailsVisible ? .controlAccentColor : .labelColor
         let viewSymbol = fileListController.viewMode == .details ? "list.bullet" : "square.grid.2x2"
         viewButton.image = NSImage(systemSymbolName: viewSymbol, accessibilityDescription: nil)
-        zoomSlider.doubleValue = Double(fileListController.zoomLevel)
+        updateZoomControls()
     }
 
     private func synchronizeCutAppearance() {
@@ -2175,12 +2178,21 @@ final class MainViewController: NSViewController,
     }
 
     @objc private func changeZoomFromSlider(_ sender: NSSlider) {
+        guard displaysFileItems else { return }
         fileListController.setZoomLevel(sender.integerValue)
     }
 
-    @objc func zoomIn(_ sender: Any?) { fileListController.adjustZoomStep(1) }
-    @objc func zoomOut(_ sender: Any?) { fileListController.adjustZoomStep(-1) }
-    @objc func actualSize(_ sender: Any?) { fileListController.resetZoom() }
+    @objc func zoomIn(_ sender: Any?) {
+        if displaysFileItems { fileListController.adjustZoomStep(1) }
+    }
+
+    @objc func zoomOut(_ sender: Any?) {
+        if displaysFileItems { fileListController.adjustZoomStep(-1) }
+    }
+
+    @objc func actualSize(_ sender: Any?) {
+        if displaysFileItems { fileListController.resetZoom() }
+    }
 
     @objc func showViewOptions(_ sender: Any?) {
         showViewMenu(viewButton)
@@ -2190,14 +2202,21 @@ final class MainViewController: NSViewController,
         if let container = view.window?.contentViewController as? ExplorerWindowViewController {
             container.toggleSidebarVisibility()
         } else {
-            setSidebarVisible(sidebarController.view.superview !== mainSplit)
+            setSidebarVisible(!sidebarRequestedVisible)
         }
     }
 
     func setSidebarVisible(_ visible: Bool) {
         sidebarRequestedVisible = visible
         guard isViewLoaded else { return }
+        updateSidebarVisibility()
+    }
+
+    private func updateSidebarVisibility() {
         let sidebar = sidebarController.view
+        let minimum = Self.minimumSidebarWidth + Self.minimumContentWidth + mainSplit.dividerThickness
+        let visible = sidebarRequestedVisible && !desktopPresentation
+            && (view.bounds.width == 0 || view.bounds.width >= minimum)
         if visible && sidebar.superview !== mainSplit {
             sidebar.isHidden = false
             mainSplit.insertArrangedSubview(sidebar, at: 0)
@@ -2212,10 +2231,16 @@ final class MainViewController: NSViewController,
         }
     }
 
-    private func initializeSidebarWidthIfNeeded() {
-        guard !sidebarWidthInitialized, mainSplit.bounds.width > 0 else { return }
-        sidebarWidthInitialized = true
+    private func updateSidebarLayout() {
+        guard !desktopPresentation, mainSplit.bounds.width > 0,
+              abs(sidebarContainerWidth - mainSplit.bounds.width) > 0.5 else { return }
+        sidebarContainerWidth = mainSplit.bounds.width
+        updateSidebarVisibility()
         restoreSidebarWidth()
+    }
+
+    private var maximumSidebarWidth: CGFloat {
+        max(Self.minimumSidebarWidth, mainSplit.bounds.width - Self.minimumContentWidth - mainSplit.dividerThickness)
     }
 
     private func restoreSidebarWidth() {
@@ -2224,8 +2249,10 @@ final class MainViewController: NSViewController,
         defer { isRestoringSidebarWidth = false }
         let savedWidth = UserDefaults.standard.object(forKey: Self.sidebarWidthKey) as? Double
         let desiredWidth = CGFloat(savedWidth ?? 210)
-        let maximum = max(80, mainSplit.bounds.width - 80)
-        mainSplit.setPosition(min(max(desiredWidth, 80), maximum), ofDividerAt: 0)
+        let target = min(max(desiredWidth, Self.minimumSidebarWidth), maximumSidebarWidth)
+        if abs(sidebarController.view.frame.width - target) > 0.5 {
+            mainSplit.setPosition(target, ofDividerAt: 0)
+        }
     }
 
     func splitView(
@@ -2234,7 +2261,7 @@ final class MainViewController: NSViewController,
         ofSubviewAt dividerIndex: Int
     ) -> CGFloat {
         guard splitView === mainSplit, dividerIndex == 0, mainSplit.arrangedSubviews.count > 1 else { return proposedMinimumPosition }
-        return max(proposedMinimumPosition, 80)
+        return max(proposedMinimumPosition, Self.minimumSidebarWidth)
     }
 
     func splitView(
@@ -2243,8 +2270,7 @@ final class MainViewController: NSViewController,
         ofSubviewAt dividerIndex: Int
     ) -> CGFloat {
         guard splitView === mainSplit, dividerIndex == 0, mainSplit.arrangedSubviews.count > 1 else { return proposedMaximumPosition }
-        let maximum = max(80, splitView.bounds.width - 80)
-        return min(proposedMaximumPosition, maximum)
+        return min(proposedMaximumPosition, maximumSidebarWidth)
     }
 
     func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
@@ -2253,12 +2279,19 @@ final class MainViewController: NSViewController,
     }
 
     func splitViewDidResizeSubviews(_ notification: Notification) {
-        guard let resizedSplitView = notification.object as? NSSplitView,
-              resizedSplitView === mainSplit,
-              sidebarWidthInitialized,
-              !isRestoringSidebarWidth,
-              !sidebarController.view.isHidden else { return }
-        UserDefaults.standard.set(Double(sidebarController.view.frame.width), forKey: Self.sidebarWidthKey)
+        guard notification.object as? NSSplitView === mainSplit, !isRestoringSidebarWidth,
+              isViewLoaded, mainSplit.arrangedSubviews.count > 0 else { return }
+        if abs(sidebarContainerWidth - mainSplit.bounds.width) > 0.5 {
+            updateSidebarLayout()
+            return
+        }
+        guard !sidebarController.view.isHidden, mainSplit.arrangedSubviews.count == 2 else { return }
+        let width = sidebarController.view.frame.width
+        guard width >= Self.minimumSidebarWidth, width <= maximumSidebarWidth else {
+            restoreSidebarWidth()
+            return
+        }
+        UserDefaults.standard.set(Double(width), forKey: Self.sidebarWidthKey)
     }
 
     @objc func toggleStatusBar(_ sender: Any?) {
@@ -3627,6 +3660,8 @@ final class MainViewController: NSViewController,
         }
     }
 
+    var homeFavorites: [(title: String, url: URL)] { sidebarController.favoriteFolders }
+
     func homeView(_ homeView: HomeViewController, didOpen url: URL) { navigate(to: url) }
 
     func networkView(_ networkView: NetworkViewController, didRequestConnect address: String?) {
@@ -3760,7 +3795,7 @@ final class MainViewController: NSViewController,
     func fileList(_ fileList: FileListViewController, didChangeViewMode mode: FileViewMode) {
         let symbol = mode == .details ? "list.bullet" : "square.grid.2x2"
         viewButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        zoomSlider.doubleValue = Double(fileList.zoomLevel)
+        updateZoomControls()
     }
 
     func fileListDidRequestRename(_ fileList: FileListViewController) { rename(nil) }

@@ -86,12 +86,13 @@ final class FileTableView: NSTableView {
         }
     }
 
-    override func mouseDown(with event: NSEvent) {
+    /// Handle custom selection gestures before handing regular item clicks to AppKit.
+    func prepareItemMouseDown(_ event: NSEvent) -> Int? {
         let point = convert(event.locationInWindow, from: nil)
         let clicked = row(at: point)
         if clicked >= 0, onNonItemClick?(clicked) == true {
             InputDiagnostics.log("  table group-row click row=\(clicked)")
-            return
+            return nil
         }
         let clickedColumn = column(at: point)
         let isSpacer = clickedColumn < 0
@@ -99,21 +100,23 @@ final class FileTableView: NSTableView {
         if clicked < 0 || isSpacer {
             InputDiagnostics.log("  table marquee row=\(clicked) column=\(clickedColumn)")
             performLiveMarqueeSelection(startingAt: point, event: event)
-            return
+            return nil
         }
-        if clicked >= 0,
-           event.modifierFlags.contains(.shift),
+        if event.modifierFlags.contains(.shift),
            onShiftClick?(clicked, event.modifierFlags.contains(.command)) == true {
-            return
+            return nil
         }
-        collapseMultipleSelectionForPlainClick(at: clicked, modifiers: event.modifierFlags)
+        return clicked
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let clicked = prepareItemMouseDown(event) else { return }
+        // Let AppKit distinguish a click from a drag before reducing the selection.
         let started = InputDiagnostics.now
         super.mouseDown(with: event)
         InputDiagnostics.log("  table click row=\(clicked) of \(numberOfRows) selectedAfter=\(Array(selectedRowIndexes.prefix(4))) ms=\(InputDiagnostics.milliseconds(since: started))")
-        if clicked >= 0, !event.modifierFlags.contains(.shift) {
+        if !event.modifierFlags.contains(.shift) {
             onSelectionAnchorChanged?(clicked)
-        } else if clicked < 0, !event.modifierFlags.contains(.shift) {
-            onBlankClick?()
         }
     }
 
@@ -128,18 +131,6 @@ final class FileTableView: NSTableView {
         border.lineWidth = 1
         border.stroke()
         NSGraphicsContext.restoreGraphicsState()
-    }
-
-    func collapseMultipleSelectionForPlainClick(at row: Int, modifiers: NSEvent.ModifierFlags) {
-        let selectionModifiers: NSEvent.ModifierFlags = [.command, .shift, .control]
-        guard row >= 0,
-              selectedRowIndexes.count > 1,
-              selectedRowIndexes.contains(row),
-              modifiers.intersection(selectionModifiers).isEmpty else { return }
-        // NSTableView normally keeps the whole selection until mouse-up so it
-        // can start a multi-item drag. Collapse it on mouse-down so a plain
-        // click gives immediate feedback and drags only that item.
-        selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
     }
 
     private func performLiveMarqueeSelection(startingAt startPoint: NSPoint, event: NSEvent) {

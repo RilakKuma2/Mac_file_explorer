@@ -382,20 +382,15 @@ struct FileListViewControllerTests {
         ])
     }
 
-    @Test("Plain-clicking one of several selected rows focuses it immediately")
+    @Test("The list selection highlight ends before the empty spacer column")
     @MainActor
-    func plainClickCollapsesMultipleSelection() throws {
+    func selectionHighlightBounds() throws {
         let fixture = try makeFileFixture(names: ["alpha.txt", "beta.txt", "charlie.txt"])
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let controller = FileListViewController()
         _ = controller.view
         controller.display(items: fixture.items, in: fixture.directory)
         let table = try #require(allSubviews(of: controller.view).compactMap { $0 as? FileTableView }.first)
-        table.selectRowIndexes(IndexSet([0, 1, 2]), byExtendingSelection: false)
-
-        table.collapseMultipleSelectionForPlainClick(at: 1, modifiers: [])
-
-        #expect(table.selectedRowIndexes == IndexSet(integer: 1))
         #expect(table.tableColumns.last?.identifier == FileTableView.spacerColumnIdentifier)
         let rowView = try #require(controller.tableView(table, rowViewForRow: 1) as? FileTableRowView)
         let sizeColumn = table.column(withIdentifier: NSUserInterfaceItemIdentifier("size"))
@@ -809,5 +804,84 @@ struct FileListViewControllerTests {
         #expect(measurement.bytes == 2)
         #expect(measurement.display(using: ByteCountFormatter()).hasPrefix("≥ "))
         #expect(FolderSizeCalculator.logicalSize(of: root) == nil)
+    }
+}
+
+/// Capture AppKit's proposed drag without starting a system drag session.
+@MainActor
+private final class IconDragRecorder: NSObject, NSCollectionViewDelegate {
+    var paths: Set<IndexPath> = []
+
+    func collectionView(_ collectionView: NSCollectionView, canDragItemsAt indexPaths: Set<IndexPath>,
+                        with event: NSEvent) -> Bool {
+        paths = indexPaths
+        return false
+    }
+
+    func collectionView(_ collectionView: NSCollectionView,
+                        pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
+        paths.insert(indexPath)
+        return nil
+    }
+}
+
+extension FileListViewControllerTests {
+    @MainActor
+    @Test("Dragging a selected item keeps all selected files, including nonadjacent items",
+          arguments: [FileViewMode.details, .icons])
+    func multiFileDrag(mode: FileViewMode) throws {
+        let fixture = try makeFileFixture(names: ["a.txt", "b.txt", "c.txt", "d.txt"])
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let controller = FileListViewController()
+        let frame = NSRect(x: 0, y: 0, width: 920, height: 480)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentViewController = controller
+        controller.view.frame = frame
+        controller.display(items: fixture.items, in: fixture.directory)
+        controller.setDateGroupingMode(.disabled)
+        controller.setViewMode(mode)
+        controller.view.layoutSubtreeIfNeeded()
+        let selected = [0, 1, 3].map { fixture.items[$0].url }
+        controller.select(urls: selected)
+        func mouse(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+        }
+
+        let views = allSubviews(of: controller.view)
+        switch mode {
+        case .details:
+            let table = try #require(views.compactMap { $0 as? FileTableView }.first)
+            let point = table.convert(NSPoint(x: 50, y: table.rect(ofRow: 1).midY), to: nil)
+            let down = try mouse(.leftMouseDown, at: point)
+            #expect(table.prepareItemMouseDown(down) == 1)
+            let files = table.selectedRowIndexes.compactMap {
+                controller.tableView(table, pasteboardWriterForRow: $0) as? URL
+            }
+            #expect(files == selected)
+        case .icons:
+            let icons = try #require(views.compactMap { $0 as? FileCollectionView }.first)
+            let recorder = IconDragRecorder()
+            icons.delegate = recorder
+            defer { icons.delegate = controller }
+            let path = IndexPath(item: 1, section: 0)
+            let item = try #require(icons.collectionViewLayout?.layoutAttributesForItem(at: path))
+            let point = icons.convert(NSPoint(x: item.frame.midX, y: item.frame.midY), to: nil)
+            let end = NSPoint(x: point.x + 36, y: point.y)
+            icons.mouseDown(with: try mouse(.leftMouseDown, at: point))
+            icons.mouseDragged(with: try mouse(.leftMouseDragged, at: end))
+            icons.mouseUp(with: try mouse(.leftMouseUp, at: end))
+            let files = recorder.paths.compactMap {
+                controller.collectionView(icons, pasteboardWriterForItemAt: $0) as? URL
+            }
+            #expect(Set(files) == Set(selected))
+            #expect(Set(controller.selectedItems.map(\.url)) == Set(selected))
+
+            icons.mouseDown(with: try mouse(.leftMouseDown, at: point))
+            #expect(icons.selectionIndexPaths.count == 3)
+            icons.mouseUp(with: try mouse(.leftMouseUp, at: point))
+            #expect(icons.selectionIndexPaths == [path])
+        }
     }
 }

@@ -10,6 +10,11 @@ private final class HomeDocumentView: NSView {
 private final class HomeDoubleClickButton: NSButton {
     override var acceptsFirstResponder: Bool { true }
 
+    // The icon, labels and pin are all part of the same button.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard event.clickCount >= 2 else {
             window?.makeFirstResponder(self)
@@ -20,6 +25,7 @@ private final class HomeDoubleClickButton: NSButton {
 }
 
 protocol HomeViewControllerDelegate: AnyObject {
+    var homeFavorites: [(title: String, url: URL)] { get }
     func homeView(_ homeView: HomeViewController, didOpen url: URL)
 }
 
@@ -27,7 +33,10 @@ final class HomeViewController: NSViewController {
     weak var delegate: HomeViewControllerDelegate?
 
     private let contentStack = NSStackView()
-    private weak var quickAccessGrid: NSGridView?
+    private var quickAccessCollapsed = false
+    private weak var quickAccessBody: NSView?
+    private weak var chips: NSStackView?
+    private var cardRows: [NSStackView] = []
     private var locations: [(title: String, url: URL)] = []
     private var recentURLs: [URL] = []
     private var spotlightRecentURLs: [URL] = []
@@ -117,16 +126,25 @@ final class HomeViewController: NSViewController {
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        guard let grid = quickAccessGrid else { return }
-        let usableWidth = max(300, view.bounds.width - 48)
-        let columnWidth = min(330, max(140, usableWidth * 0.38))
-        grid.column(at: 0).width = columnWidth
-        grid.column(at: 1).width = columnWidth
+        let width = view.bounds.width
+        guard width > 0 else { return }
+        let direction: NSUserInterfaceLayoutOrientation = width < 440 ? .vertical : .horizontal
+        for row in cardRows where row.orientation != direction {
+            row.orientation = direction
+            row.spacing = direction == .horizontal ? 14 : 0
+        }
+        let chipDirection: NSUserInterfaceLayoutOrientation = width < 300 ? .vertical : .horizontal
+        if chips?.orientation != chipDirection { chips?.orientation = chipDirection }
+    }
+
+    private func addContentRow(_ row: NSView) {
+        contentStack.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: contentStack.widthAnchor, constant: -48).isActive = true
     }
 
     private func rebuild() {
         needsRebuild = false
-        quickAccessGrid = nil
+        cardRows.removeAll()
         contentStack.arrangedSubviews.forEach {
             contentStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
@@ -137,51 +155,45 @@ final class HomeViewController: NSViewController {
         }
 
         if !recentOnly {
-            let headingRow = NSStackView()
-            headingRow.orientation = .horizontal
-            headingRow.spacing = 10
-            let disclosure = NSImageView(image: NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil) ?? NSImage())
-            disclosure.contentTintColor = .labelColor
-            disclosure.translatesAutoresizingMaskIntoConstraints = false
-            disclosure.widthAnchor.constraint(equalToConstant: 16).isActive = true
-            let heading = NSTextField(labelWithString: L10n.text("Quick access"))
+            let heading = NSButton(title: L10n.text("Quick access"), target: self, action: #selector(toggleQuickAccess(_:)))
+            heading.isBordered = false
+            heading.imagePosition = .imageLeading
             heading.font = .systemFont(ofSize: 15, weight: .semibold)
-            headingRow.addArrangedSubview(disclosure)
-            headingRow.addArrangedSubview(heading)
-            contentStack.addArrangedSubview(headingRow)
-            contentStack.setCustomSpacing(6, after: headingRow)
+            updateDisclosure(heading)
+            contentStack.addArrangedSubview(heading)
+            contentStack.setCustomSpacing(6, after: heading)
 
+            let body = NSStackView()
+            body.orientation = .vertical
+            body.alignment = .leading
+            body.spacing = 0
             if locations.isEmpty {
-                let empty = NSTextField(labelWithString: L10n.text("No matching locations"))
-                empty.textColor = .secondaryLabelColor
-                contentStack.addArrangedSubview(empty)
+                body.addArrangedSubview(NSTextField(labelWithString: L10n.text("No matching locations")))
             } else {
-                let rows = stride(from: 0, to: locations.count, by: 2).map { index -> [NSView] in
-                    var row: [NSView] = [makeLocationCard(at: index)]
-                    if locations.indices.contains(index + 1) {
-                        row.append(makeLocationCard(at: index + 1))
-                    } else {
-                        row.append(NSView())
+                for index in stride(from: 0, to: locations.count, by: 2) {
+                    let row = NSStackView()
+                    row.orientation = view.bounds.width < 440 ? .vertical : .horizontal
+                    row.distribution = .fillEqually
+                    row.spacing = row.orientation == .horizontal ? 14 : 0
+                    for i in index..<min(index + 2, locations.count) {
+                        row.addArrangedSubview(makeLocationCard(at: i))
                     }
-                    return row
+                    cardRows.append(row)
+                    body.addArrangedSubview(row)
+                    row.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
                 }
-                let grid = NSGridView(views: rows)
-                grid.translatesAutoresizingMaskIntoConstraints = false
-                grid.rowSpacing = 0
-                grid.columnSpacing = 14
-                grid.column(at: 0).width = 300
-                grid.column(at: 1).width = 300
-                quickAccessGrid = grid
-                contentStack.addArrangedSubview(grid)
-                contentStack.setCustomSpacing(8, after: grid)
             }
+            addContentRow(body)
+            body.isHidden = quickAccessCollapsed
+            quickAccessBody = body
 
             let chips = NSStackView()
-            chips.orientation = .horizontal
+            chips.orientation = view.bounds.width < 300 ? .vertical : .horizontal
             chips.spacing = 8
-            chips.addArrangedSubview(makeChip(title: L10n.text("Favorites"), symbol: "star", selected: true, action: nil))
-            chips.addArrangedSubview(makeChip(title: L10n.text("Shared"), symbol: "person.2", selected: false, action: #selector(openShared(_:))))
+            chips.addArrangedSubview(makeChip(title: L10n.text("Favorites"), symbol: "star", action: #selector(showFavorites(_:))))
+            chips.addArrangedSubview(makeChip(title: L10n.text("Shared"), symbol: "person.2", action: #selector(openShared(_:))))
             contentStack.addArrangedSubview(chips)
+            self.chips = chips
         }
 
         let recentHeading = NSTextField(labelWithString: L10n.text("Recent"))
@@ -217,11 +229,13 @@ final class HomeViewController: NSViewController {
                 button.target = self
                 button.action = #selector(openRecent(_:))
                 button.toolTip = url.path
-                button.widthAnchor.constraint(equalToConstant: 520).isActive = true
-                button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+                button.lineBreakMode = .byTruncatingTail
+                button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 recentStack.addArrangedSubview(button)
+                button.widthAnchor.constraint(equalTo: recentStack.widthAnchor).isActive = true
+                button.heightAnchor.constraint(equalToConstant: 28).isActive = true
             }
-            contentStack.addArrangedSubview(recentStack)
+            addContentRow(recentStack)
         }
     }
 
@@ -310,11 +324,13 @@ final class HomeViewController: NSViewController {
         let title = NSTextField(labelWithString: location.title)
         title.translatesAutoresizingMaskIntoConstraints = false
         title.font = .systemFont(ofSize: 13, weight: .medium)
+        title.lineBreakMode = .byTruncatingTail
         button.addSubview(title)
 
         let subtitle = NSTextField(labelWithString: L10n.text("Stored locally"))
         subtitle.translatesAutoresizingMaskIntoConstraints = false
         subtitle.textColor = .secondaryLabelColor
+        subtitle.lineBreakMode = .byTruncatingTail
         subtitle.font = .systemFont(ofSize: 11)
         button.addSubview(subtitle)
 
@@ -336,20 +352,54 @@ final class HomeViewController: NSViewController {
             subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
             pin.leadingAnchor.constraint(equalTo: subtitle.trailingAnchor, constant: 8),
             pin.centerYAnchor.constraint(equalTo: subtitle.centerYAnchor),
+            pin.trailingAnchor.constraint(lessThanOrEqualTo: button.trailingAnchor, constant: -6),
             pin.widthAnchor.constraint(equalToConstant: 12),
             pin.heightAnchor.constraint(equalToConstant: 12)
         ])
         return button
     }
 
-    private func makeChip(title: String, symbol: String, selected: Bool, action: Selector?) -> NSButton {
-        let button = NSButton(title: title, target: action == nil ? nil : self, action: action)
+    private func updateDisclosure(_ button: NSButton) {
+        let symbol = quickAccessCollapsed ? "chevron.right" : "chevron.down"
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        button.setAccessibilityExpanded(!quickAccessCollapsed)
+    }
+
+    @objc private func toggleQuickAccess(_ sender: NSButton) {
+        quickAccessCollapsed.toggle()
+        quickAccessBody?.isHidden = quickAccessCollapsed
+        updateDisclosure(sender)
+    }
+
+    private func makeChip(title: String, symbol: String, action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         button.imagePosition = .imageLeading
         button.bezelStyle = .rounded
-        button.font = .systemFont(ofSize: 13, weight: selected ? .medium : .regular)
-        button.contentTintColor = selected ? .controlAccentColor : .labelColor
         return button
+    }
+
+    func favoritesMenu() -> NSMenu {
+        let menu = NSMenu()
+        for favorite in delegate?.homeFavorites ?? [] {
+            let item = menu.addItem(withTitle: favorite.title, action: #selector(openFavorite(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = favorite.url
+            item.toolTip = favorite.url.path
+        }
+        if menu.items.isEmpty {
+            menu.addItem(withTitle: L10n.text("No matching locations"), action: nil, keyEquivalent: "").isEnabled = false
+        }
+        return menu
+    }
+
+    @objc private func showFavorites(_ sender: NSButton) {
+        favoritesMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+    }
+
+    @objc private func openFavorite(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        delegate?.homeView(self, didOpen: url)
     }
 
     @objc private func openLocation(_ sender: NSButton) {
