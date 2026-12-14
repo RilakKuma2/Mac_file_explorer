@@ -43,12 +43,20 @@ enum FileTransferError: LocalizedError {
 }
 
 struct TransferConflicts {
+    struct Pair {
+        let source: URL
+        let incoming: FileEntryRevision?
+        let target: URL
+        let existing: FileEntryRevision
+    }
+
+    private(set) var pairs: [Pair] = []
     var existing: [String: FileEntryRevision] = [:]
     var hasDirectory = false
     var hasRepeatedName = false
     var allowsReplacement: Bool { !hasDirectory && !hasRepeatedName }
 
-    init(sources: [URL], destination: URL) {
+    init(sources: [URL], destination: URL, includePreview: Bool = false) {
         let sensitive = (try? destination.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
             .volumeSupportsCaseSensitiveNames) == true
         var reserved = Set<String>()
@@ -59,6 +67,9 @@ struct TransferConflicts {
             let target = destination.appendingPathComponent(name)
             guard target.standardizedFileURL != source.standardizedFileURL,
                   let identity = FileEntryRevision(at: target) else { continue }
+            if includePreview {
+                pairs.append(Pair(source: source, incoming: FileEntryRevision(at: source), target: target, existing: identity))
+            }
             existing[target.path] = identity
             if Self.isDirectory(target) { hasDirectory = true }
         }
@@ -66,6 +77,35 @@ struct TransferConflicts {
 
     static func isDirectory(_ url: URL) -> Bool {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
+    }
+}
+
+struct TransferSummary {
+    enum Reason { case skipped, cancelled, failed }
+    let kind: FileTransferKind
+    let reason: Reason
+    let completed: Int
+    let remaining: [URL]
+
+    init?(kind: FileTransferKind, sources: [URL], result: FileTransferResult?, reason: Reason) {
+        let remaining = result?.remainingSources ?? sources
+        guard !remaining.isEmpty, result != nil || reason == .cancelled else { return nil }
+        self.kind = kind
+        self.reason = reason
+        self.remaining = remaining
+        completed = kind == .move ? result?.completedMoves.count ?? 0 : result?.createdURLs.count ?? 0
+    }
+
+    var text: String {
+        let status: String
+        switch reason {
+        case .skipped: status = L10n.text("Skipped")
+        case .cancelled: status = L10n.text("Cancelled")
+        case .failed: status = L10n.text("Incomplete transfer")
+        }
+        return (kind == .move ? L10n.text("Move") : L10n.text("Copy")) + " · "
+            + String(format: L10n.text("%d completed"), completed)
+            + " · " + status + " · " + String(format: L10n.text("%d remaining"), remaining.count)
     }
 }
 

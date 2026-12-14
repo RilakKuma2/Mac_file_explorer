@@ -38,6 +38,9 @@ struct FileEntryRevision: Equatable {
         changedNanos = value.st_ctimespec.tv_nsec
     }
 
+    var byteCount: Int64? { (mode & S_IFMT) == S_IFDIR ? nil : size }
+    var modificationDate: Date { Date(timeIntervalSince1970: TimeInterval(modifiedSeconds)) }
+
     // The rename itself may update ctime. Capture it again for subsequent checks.
     func matchesAfterRename(_ other: Self) -> Bool {
         device == other.device && inode == other.inode && size == other.size && mode == other.mode

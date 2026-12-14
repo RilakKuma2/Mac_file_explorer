@@ -262,6 +262,36 @@ final class FileSystemService {
         return destination
     }
 
+    /// Shared by the live preview and the final check immediately before staging.
+    static func renameConflictCount(_ changes: [(source: URL, destination: URL)]) throws -> Int {
+        let originals = Set(changes.map { $0.source.standardizedFileURL.path })
+        guard originals.count == changes.count else { throw FileSystemServiceError.nameConflict }
+        var caseSensitivity: [URL: Bool] = [:]
+        var seen = Set<String>()
+        var conflicts = 0
+        for entry in changes {
+            try Task.checkCancellation()
+            let parent = entry.source.deletingLastPathComponent()
+            if caseSensitivity[parent] == nil {
+                caseSensitivity[parent] = try parent.resourceValues(
+                    forKeys: [.volumeSupportsCaseSensitiveNamesKey]
+                ).volumeSupportsCaseSensitiveNames ?? true
+            }
+            let sensitive = caseSensitivity[parent] == true
+            let path = entry.destination.standardizedFileURL.path
+            let key = sensitive ? path : path.folding(options: .caseInsensitive, locale: nil)
+            guard seen.insert(key).inserted else { conflicts += 1; continue }
+            if originals.contains(path) || !entryExists(at: entry.destination) { continue }
+            // Only a different spelling of the same name is safe. Hard links may share an inode.
+            if !sensitive,
+               entry.source.lastPathComponent.caseInsensitiveCompare(entry.destination.lastPathComponent) == .orderedSame,
+               let identity = FileEntryIdentity(at: entry.source),
+               FileEntryIdentity(at: entry.destination) == identity { continue }
+            conflicts += 1
+        }
+        return conflicts
+    }
+
     func batchRename(_ changes: [(source: URL, name: String)], preservingWhitespace: Bool = false) throws -> [URL] {
         guard !changes.isEmpty else { throw FileSystemServiceError.noSelection }
         let prepared = try changes.map { change -> (source: URL, temporary: URL, destination: URL) in
@@ -278,29 +308,8 @@ final class FileSystemService {
             return (change.source, temporary, parent.appendingPathComponent(name))
         }
 
-        let originalPaths = Set(prepared.map { $0.source.standardizedFileURL.path })
-        let destinationPaths = prepared.map { $0.destination.standardizedFileURL.path }
-        guard originalPaths.count == prepared.count,
-              Set(destinationPaths).count == destinationPaths.count else {
+        guard try Self.renameConflictCount(prepared.map { ($0.source, $0.destination) }) == 0 else {
             throw FileSystemServiceError.nameConflict
-        }
-        var caseSensitivity: [URL: Bool] = [:]
-        for entry in prepared where Self.entryExists(at: entry.destination) {
-            if originalPaths.contains(entry.destination.standardizedFileURL.path) { continue }
-            let parent = entry.source.deletingLastPathComponent()
-            if caseSensitivity[parent] == nil {
-                caseSensitivity[parent] = try parent.resourceValues(
-                    forKeys: [.volumeSupportsCaseSensitiveNamesKey]
-                ).volumeSupportsCaseSensitiveNames ?? true
-            }
-            // Only allow a different spelling of this same name. An unrelated
-            // hard link can share the inode, even on a case-sensitive volume.
-            guard caseSensitivity[parent] == false,
-                  entry.source.lastPathComponent.caseInsensitiveCompare(entry.destination.lastPathComponent) == .orderedSame,
-                  let identity = FileEntryIdentity(at: entry.source),
-                  FileEntryIdentity(at: entry.destination) == identity else {
-                throw FileSystemServiceError.nameConflict
-            }
         }
 
         typealias RenameEntry = (source: URL, temporary: URL, destination: URL)

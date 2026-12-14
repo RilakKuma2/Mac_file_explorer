@@ -29,6 +29,7 @@ private final class DirectoryMetadataLoadToken {
 }
 
 private struct ExplorerFileUndoAction {
+    let title: String
     let undo: () throws -> Void
     let redo: () throws -> Void
 }
@@ -94,6 +95,9 @@ final class MainViewController: NSViewController,
     private let sortButton = NSButton()
     private let viewButton = NSButton()
     private let filterButton = NSButton()
+    private let transferNotice = NSStackView()
+    private let transferDetails = NSButton()
+    private var transferSummary: TransferSummary?
     private let moreButton = NSButton()
     private let splitButton = NSButton()
     private let diskUsageButton = NSButton()
@@ -286,6 +290,20 @@ final class MainViewController: NSViewController,
         let commandBar = makeCommandBar()
         rootStack.addArrangedSubview(commandBar)
         rootStack.addArrangedSubview(navigationBar)
+        transferNotice.edgeInsets = .init(top: 2, left: 10, bottom: 2, right: 10)
+        transferDetails.target = self
+        transferDetails.action = #selector(showRemainingTransfers)
+        transferDetails.bezelStyle = .rounded
+        transferDetails.lineBreakMode = .byTruncatingTail
+        transferDetails.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        transferDetails.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        transferNotice.addArrangedSubview(transferDetails)
+        let dismiss = NSButton(image: NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: L10n.text("Close"))!,
+                               target: self, action: #selector(dismissTransferNotice))
+        dismiss.isBordered = false
+        transferNotice.addArrangedSubview(dismiss)
+        rootStack.addArrangedSubview(transferNotice)
+        transferNotice.isHidden = true
         commandBar.isHidden = desktopPresentation
         navigationBar.isHidden = desktopPresentation
 
@@ -1363,20 +1381,24 @@ final class MainViewController: NSViewController,
         !fileRedoActions.isEmpty && !isPerformingFileUndo && !isPerformingStandaloneMutation
     }
 
+    var fileUndoTitle: String? { fileUndoActions.last?.title }
+    var fileRedoTitle: String? { fileRedoActions.last?.title }
+
     private func registerFileUndo(
+        title: String,
         undo: @escaping () throws -> Void,
         redo: @escaping () throws -> Void
     ) {
-        fileUndoActions.append(ExplorerFileUndoAction(undo: undo, redo: redo))
+        fileUndoActions.append(ExplorerFileUndoAction(title: title, undo: undo, redo: redo))
         if fileUndoActions.count > 50 { fileUndoActions.removeFirst(fileUndoActions.count - 50) }
         fileRedoActions.removeAll()
     }
 
-    private func registerCreatedItemsUndo(_ state: CreatedItemsHistoryState) {
-        registerFileUndo(undo: { try state.undo() }, redo: { try state.redo() })
+    private func registerCreatedItemsUndo(_ state: CreatedItemsHistoryState, title: String = L10n.text("New")) {
+        registerFileUndo(title: title, undo: { try state.undo() }, redo: { try state.redo() })
     }
 
-    private func registerMovesUndo(_ state: MovedItemsHistoryState) {
+    private func registerMovesUndo(_ state: MovedItemsHistoryState, title: String = L10n.text("Rename")) {
         guard !state.moves.isEmpty else { return }
         let relocatePins: (Bool) -> Void = { reverse in
             let work = {
@@ -1389,6 +1411,7 @@ final class MainViewController: NSViewController,
         }
         relocatePins(false)
         registerFileUndo(
+            title: title + " (\(state.moves.count))",
             undo: { [fileSystem] in
                 try state.apply(undo: true, using: fileSystem)
                 relocatePins(true)
@@ -1418,6 +1441,7 @@ final class MainViewController: NSViewController,
         }
         relocatePins(false)
         registerFileUndo(
+            title: L10n.text("New Folder"),
             undo: {
                 try transaction.undo()
                 relocatePins(true)
@@ -1819,11 +1843,20 @@ final class MainViewController: NSViewController,
         statusLabel.stringValue = String(format: L10n.text("Added %d items to File Shelf"), urls.count)
     }
 
-    func acceptShelfItems(kind: FileTransferKind) {
-        let urls = FileShelf.shared.urls
-        guard !urls.isEmpty, let destination = currentLocation.folderURL else { return }
-        startTransfer(kind: kind, urls: urls, destination: destination) { result in
-            if kind == .move { FileShelf.shared.remove(result.completedMoves.map(\.source)) }
+    func acceptShelfItems(_ urls: [URL], kind: FileTransferKind, destination: URL) {
+        guard !urls.isEmpty else { return }
+        let generation = locationGeneration
+        Task { @MainActor [weak self] in
+            let online = await Task.detached(priority: .userInitiated) {
+                FileShelf.availableItems(in: urls)
+            }.value
+            guard let self, self.locationGeneration == generation, !online.isEmpty else { return }
+            let current = Set(FileShelf.shared.urls)
+            let sources = online.filter(current.contains)
+            guard !sources.isEmpty else { return }
+            self.startTransfer(kind: kind, urls: sources, destination: destination) { result in
+                if kind == .move { FileShelf.shared.remove(result.completedMoves.map(\.source)) }
+            }
         }
     }
 
@@ -2626,34 +2659,31 @@ final class MainViewController: NSViewController,
         let alert = NSAlert()
         alert.messageText = String(format: L10n.text("Rename %d Items"), items.count)
         alert.informativeText = L10n.text("Choose how the selected item names should change. File extensions are preserved.")
-        alert.addButton(withTitle: L10n.text("Rename"))
+        let apply = alert.addButton(withTitle: L10n.text("Rename"))
         alert.addButton(withTitle: L10n.text("Cancel"))
+        accessory.configure(items: items, applyButton: apply)
         alert.accessoryView = accessory
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
-            do {
-                let names = try accessory.proposedNames(for: items)
-                let originals = items.map(\.url)
-                let generation = self.locationGeneration
-                self.isPerformingStandaloneMutation = true
+            guard let names = accessory.validatedNames else { return }
+            let originals = items.map(\.url)
+            let generation = self.locationGeneration
+            self.isPerformingStandaloneMutation = true
+            self.updateControls()
+            FileOperationManager.shared.performSerializedMutation({ [fileSystem = self.fileSystem] in
+                let renamed = try fileSystem.batchRename(Array(zip(originals, names)))
+                return (renamed, MovedItemsHistoryState(Array(zip(renamed, originals))))
+            }) { [weak self] result in
+                guard let self else { return }
+                self.isPerformingStandaloneMutation = false
                 self.updateControls()
-                FileOperationManager.shared.performSerializedMutation({ [fileSystem = self.fileSystem] in
-                    let renamed = try fileSystem.batchRename(Array(zip(originals, names)))
-                    return (renamed, MovedItemsHistoryState(Array(zip(renamed, originals))))
-                }) { [weak self] result in
-                    guard let self else { return }
-                    self.isPerformingStandaloneMutation = false
-                    self.updateControls()
-                    switch result {
-                    case let .success((renamed, history)):
-                        self.registerMovesUndo(history)
-                        if generation == self.locationGeneration { self.loadDirectory(selectURLs: renamed) }
-                    case .failure(let error):
-                        self.present(error: error)
-                    }
+                switch result {
+                case let .success((renamed, history)):
+                    self.registerMovesUndo(history)
+                    if generation == self.locationGeneration { self.loadDirectory(selectURLs: renamed) }
+                case .failure(let error):
+                    self.present(error: error)
                 }
-            } catch {
-                self.present(error: error)
             }
         }
     }
@@ -2698,7 +2728,7 @@ final class MainViewController: NSViewController,
             self.isPerformingStandaloneMutation = false
             switch result {
             case .success(let trashed):
-                self.registerMovesUndo(trashed)
+                self.registerMovesUndo(trashed, title: L10n.text("Move to Trash"))
                 guard self.locationGeneration == operationGeneration,
                       self.currentLocation == locationAtStart else {
                     self.updateControls()
@@ -2751,7 +2781,7 @@ final class MainViewController: NSViewController,
             ? NSPasteboard.general.changeCount
             : nil
         FileOperationManager.shared.performSerializedMutation({
-            TransferConflicts(sources: urls, destination: normalizedDestination)
+            TransferConflicts(sources: urls, destination: normalizedDestination, includePreview: true)
         }) { [weak self] result in
             guard let self, case let .success(conflicts) = result else { return }
             self.resolveConflicts(conflicts, kind: kind, urls: urls, destination: normalizedDestination,
@@ -2771,13 +2801,17 @@ final class MainViewController: NSViewController,
             alert.informativeText = !conflicts.allowsReplacement
                 ? L10n.text("A folder or repeated name prevents replacement. Keep both or skip conflicting items.")
                 : L10n.text("The destination already contains items with the same names. Choose how to continue for all conflicts.")
+            alert.accessoryView = conflicts.preview()
+            if conflicts.allowsReplacement {
+                alert.informativeText += "\n" + L10n.text("Replacing files disables Undo for this entire transfer.")
+            }
             // Keep Both is deliberately the default: pressing Return must never
             // select the destructive choice in a conflict sheet. Replacing one
             // folder with another is not offered until recursive merge has a
             // complete per-child undo journal.
             alert.addButton(withTitle: L10n.text("Keep Both"))
             if conflicts.allowsReplacement {
-                alert.addButton(withTitle: L10n.text("Replace"))
+                alert.addButton(withTitle: String(format: L10n.text("Replace (%d)"), conflicts.existing.count))
             }
             alert.addButton(withTitle: L10n.text("Skip"))
             alert.addButton(withTitle: L10n.text("Cancel"))
@@ -2862,6 +2896,7 @@ final class MainViewController: NSViewController,
             switch result {
             case .success(let transferResult):
                 let createdURLs = transferResult.createdURLs
+                self.showTransferSummary(TransferSummary(kind: kind, sources: urls, result: transferResult, reason: .skipped))
                 self.registerTransferUndo(transferResult, kind: kind, conflictPolicy: conflictPolicy)
                 if clearPasteboardOnSuccess {
                     self.rewriteMovePasteboard(
@@ -2902,7 +2937,11 @@ final class MainViewController: NSViewController,
                     self.loadDirectory(preservingSelection: true)
                 }
                 self.updateControls()
-                if case FileTransferError.cancelled = underlyingError { return }
+                if case FileTransferError.cancelled = underlyingError {
+                    self.showTransferSummary(TransferSummary(kind: kind, sources: urls, result: partialResult, reason: .cancelled))
+                    return
+                }
+                self.showTransferSummary(TransferSummary(kind: kind, sources: urls, result: partialResult, reason: .failed))
                 if let partialResult {
                     self.presentPartialTransferError(
                         underlyingError,
@@ -2915,6 +2954,24 @@ final class MainViewController: NSViewController,
         }
     }
 
+    private func showTransferSummary(_ summary: TransferSummary?) {
+        guard let summary else { dismissTransferNotice(); return }
+        transferSummary = summary
+        transferDetails.title = summary.text + "  ›  " + L10n.text("View remaining items")
+        transferDetails.toolTip = transferDetails.title
+        transferNotice.isHidden = false
+    }
+
+    @objc private func dismissTransferNotice() {
+        transferSummary = nil
+        transferNotice.isHidden = true
+    }
+
+    @objc private func showRemainingTransfers() {
+        guard let summary = transferSummary else { return }
+        FileReportPresenter.remaining(summary, in: view.window)
+    }
+
     private func registerTransferUndo(
         _ result: FileTransferResult,
         kind: FileTransferKind,
@@ -2923,11 +2980,13 @@ final class MainViewController: NSViewController,
         guard conflictPolicy != .replace else { return }
         switch kind {
         case .copy:
-            if let history = result.creationHistory { registerCreatedItemsUndo(history) }
+            if let history = result.creationHistory {
+                registerCreatedItemsUndo(history, title: L10n.text("Copy") + " (\(result.createdURLs.count))")
+            }
         case .move:
             registerMovesUndo(MovedItemsHistoryState(result.completedMoves.map {
                 (current: $0.destination, original: $0.source)
-            }, recorded: result.moveIdentities))
+            }, recorded: result.moveIdentities), title: L10n.text("Move"))
         }
     }
 

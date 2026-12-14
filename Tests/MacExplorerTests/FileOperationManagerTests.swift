@@ -681,3 +681,41 @@ struct FileOperationManagerTests {
         #expect(stem.hasPrefix(String(result.dropLast(" 28.tar.gz".count))))
     }
 }
+
+extension FileOperationManagerTests {
+    @Test("Conflict preview pairs matching revisions and excludes fresh filenames")
+    func conflictPreview() throws {
+        try withDirectories { source, destination in
+            let file = source.appendingPathComponent("report.txt")
+            try Data([1, 2]).write(to: file)
+            let target = destination.appendingPathComponent("report.txt")
+            try Data([3]).write(to: target)
+            let conflicts = TransferConflicts(sources: [file, source.appendingPathComponent("new")],
+                                              destination: destination, includePreview: true)
+            #expect(conflicts.pairs.count == 1)
+            let pair = try #require(conflicts.pairs.first)
+            #expect(pair.source == file && pair.target == target)
+            #expect(pair.incoming?.byteCount == 2)
+            #expect(pair.existing.byteCount == 1)
+            #expect(conflicts.existing[target.path] == pair.existing)
+            #expect(conflicts.allowsReplacement)
+        }
+    }
+}
+
+extension FileOperationManagerTests {
+    @Test func transferOutcome() throws {
+        let sources = ["a", "b", "c"].map { URL(fileURLWithPath: "/" + $0) }
+        let remaining = Array(sources.dropFirst())
+        let partial = FileTransferResult(createdURLs: [sources[0]], completedMoves: [], remainingSources: remaining)
+        for reason in [TransferSummary.Reason.cancelled, .skipped, .failed] {
+            let result = try #require(TransferSummary(kind: .copy, sources: sources, result: partial, reason: reason))
+            #expect(result.completed == 1 && result.remaining == remaining)
+        }
+        let cancelled = try #require(TransferSummary(kind: .move, sources: sources, result: nil, reason: .cancelled))
+        #expect(cancelled.completed == 0 && cancelled.remaining == sources)
+        let complete = FileTransferResult(createdURLs: sources, completedMoves: [])
+        #expect(TransferSummary(kind: .copy, sources: sources, result: complete, reason: .skipped) == nil)
+        #expect(TransferSummary(kind: .move, sources: sources, result: partial, reason: .skipped)?.completed == 0)
+    }
+}

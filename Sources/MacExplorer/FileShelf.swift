@@ -1,6 +1,7 @@
 import AppKit
 
 extension Notification.Name {
+    static let explorerActiveBrowserChanged = Notification.Name("ExplorerActiveBrowserChanged")
     static let explorerFileShelfDidChange = Notification.Name("ExplorerFileShelfDidChange")
 }
 
@@ -8,17 +9,29 @@ final class FileShelf {
     static let shared = FileShelf()
     private static let defaultsKey = "ExplorerFileShelfPaths"
 
-    private(set) var urls: [URL] = []
+    private let defaults: UserDefaults
+    private(set) var urls: [URL]
 
-    private init() {
-        let paths = UserDefaults.standard.stringArray(forKey: Self.defaultsKey) ?? []
-        urls = paths.map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
-        persist()
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let paths = defaults.stringArray(forKey: Self.defaultsKey) ?? []
+        // A disconnected volume is not a request to delete persistent entries.
+        // Supplying isDirectory avoids probing every stored path on startup.
+        urls = paths.map { URL(fileURLWithPath: $0, isDirectory: false) }
+    }
+
+    static func transferItems(_ urls: [URL], selection: IndexSet, available: Set<URL>) -> [URL] {
+        let candidates = selection.isEmpty ? urls : selection.compactMap { urls.indices.contains($0) ? urls[$0] : nil }
+        return candidates.filter(available.contains)
+    }
+
+    static func availableItems(in urls: [URL]) -> [URL] {
+        urls.filter { !Task.isCancelled && FileSystemService.entryExists(at: $0) }
     }
 
     func add(_ newURLs: [URL]) {
         var seen = Set(urls.map { $0.standardizedFileURL.path })
-        for url in newURLs where FileManager.default.fileExists(atPath: url.path) {
+        for url in newURLs where url.isFileURL {
             if seen.insert(url.standardizedFileURL.path).inserted { urls.append(url) }
         }
         changed()
@@ -46,7 +59,7 @@ final class FileShelf {
     }
 
     private func persist() {
-        UserDefaults.standard.set(urls.map(\.path), forKey: Self.defaultsKey)
+        defaults.set(urls.map(\.path), forKey: Self.defaultsKey)
     }
 }
 
@@ -104,9 +117,18 @@ final class FileShelfWindowController: NSWindowController, NSTableViewDataSource
     private let moveButton = NSButton()
     private let removeButton = NSButton()
     private weak var browser: MainViewController?
+    private weak var ownerWindow: NSWindow?
+    private let destinationLabel = NSTextField(labelWithString: "")
+    private let pin = NSButton(checkboxWithTitle: L10n.text("Pin destination"), target: nil, action: nil)
+    private var pinnedFolder: URL?
+    private(set) var destination: URL?
     private var observer: NSObjectProtocol?
+    private var volumeObservers: [NSObjectProtocol] = []
+    private var displayedURLs: [URL] = []
+    private var available: Set<URL> = []
+    private var availabilityTask: Task<Void, Never>?
 
-    private init() {
+    init() {
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 400),
             styleMask: [.titled, .closable, .resizable, .utilityWindow],
@@ -124,16 +146,59 @@ final class FileShelfWindowController: NSWindowController, NSTableViewDataSource
             object: nil,
             queue: .main
         ) { [weak self] _ in self?.reload() }
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            volumeObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard self?.window?.isVisible == true else { return }
+                self?.reload()
+            })
+        }
+        for name in [NSWindow.didBecomeMainNotification, NSWindow.willCloseNotification, .explorerActiveBrowserChanged] {
+            NotificationCenter.default.addObserver(self, selector: #selector(browserChanged(_:)), name: name, object: nil)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(panelBecameKey),
+                                               name: NSWindow.didBecomeKeyNotification, object: panel)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
+        availabilityTask?.cancel()
         if let observer { NotificationCenter.default.removeObserver(observer) }
+        for token in volumeObservers { NSWorkspace.shared.notificationCenter.removeObserver(token) }
+    }
+
+    @objc private func panelBecameKey() { reload() }
+
+    @objc private func browserChanged(_ note: Notification) {
+        guard let window = note.object as? NSWindow,
+              let explorer = window.contentViewController as? ExplorerWindowViewController else { return }
+        if note.name == NSWindow.willCloseNotification {
+            if ownerWindow === window { follow(nil) }
+        } else if note.name == NSWindow.didBecomeMainNotification || window.isMainWindow
+                    || ownerWindow === window {
+            follow(note.userInfo?["browser"] as? MainViewController ?? explorer.currentBrowser)
+        }
+    }
+
+    func follow(_ browser: MainViewController?) {
+        self.browser = browser
+        ownerWindow = browser?.isViewLoaded == true ? browser?.view.window : nil
+        destination = pinnedFolder ?? browser?.currentLocation.folderURL
+        destinationLabel.stringValue = destination.map { L10n.text("Destination") + "  ›  " + $0.path }
+            ?? L10n.text("Select a destination folder")
+        destinationLabel.toolTip = destination?.path
+        pin.isEnabled = destination != nil
+        updateButtons()
+    }
+
+    @objc func pinChanged(_ sender: NSButton) {
+        pinnedFolder = sender.state == .on ? destination : nil
+        follow(browser)
     }
 
     func present(for browser: MainViewController) {
-        self.browser = browser
+        follow(browser)
         reload()
         if window?.isVisible != true { window?.center() }
         showWindow(nil)
@@ -181,6 +246,15 @@ final class FileShelfWindowController: NSWindowController, NSTableViewDataSource
         tableView.doubleAction = #selector(openShelfItem(_:))
         scroll.documentView = tableView
 
+        pin.target = self
+        pin.action = #selector(pinChanged(_:))
+        destinationLabel.lineBreakMode = .byTruncatingMiddle
+        destinationLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        destinationLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let target = NSStackView(views: [destinationLabel, pin])
+        target.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(target)
+
         let footer = NSStackView()
         footer.translatesAutoresizingMaskIntoConstraints = false
         footer.orientation = .horizontal
@@ -210,7 +284,10 @@ final class FileShelfWindowController: NSWindowController, NSTableViewDataSource
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10),
+            scroll.bottomAnchor.constraint(equalTo: target.topAnchor, constant: -10),
+            target.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10),
+            target.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
+            target.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
             footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
@@ -219,9 +296,25 @@ final class FileShelfWindowController: NSWindowController, NSTableViewDataSource
     }
 
     private func reload() {
+        availabilityTask?.cancel()
+        let urls = FileShelf.shared.urls
+        let selected = Set(tableView.selectedRowIndexes.compactMap {
+            displayedURLs.indices.contains($0) ? displayedURLs[$0] : nil
+        })
+        displayedURLs = urls
+        available.formIntersection(urls)
         tableView.reloadData()
-        countLabel.stringValue = String(format: L10n.text("%d items staged"), FileShelf.shared.urls.count)
+        tableView.selectRowIndexes(IndexSet(urls.indices.filter { selected.contains(urls[$0]) }), byExtendingSelection: false)
         updateButtons()
+        availabilityTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let entries = Set(FileShelf.availableItems(in: urls))
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, FileShelf.shared.urls == urls else { return }
+                self.available = entries
+                self.tableView.reloadData()
+                self.updateButtons()
+            }
+        }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { FileShelf.shared.urls.count }
@@ -260,7 +353,15 @@ final class FileShelfWindowController: NSWindowController, NSTableViewDataSource
             ])
             return cell
         }()
-        if identifier.rawValue == "name" {
+        let online = available.contains(url)
+        cell.toolTip = online ? url.path : L10n.text("Unavailable") + " · " + url.path
+        if !online {
+            cell.textField?.textColor = .disabledControlTextColor
+            cell.textField?.stringValue = identifier.rawValue == "name"
+                ? url.lastPathComponent : L10n.text("Unavailable") + " · " + url.deletingLastPathComponent().path
+            cell.imageView?.image = NSImage(systemSymbolName: "externaldrive.badge.exclamationmark",
+                                            accessibilityDescription: L10n.text("Unavailable"))
+        } else if identifier.rawValue == "name" {
             cell.textField?.stringValue = FileManager.default.displayName(atPath: url.path)
             cell.textField?.textColor = .labelColor
             cell.imageView?.image = NSWorkspace.shared.icon(forFile: url.path)
@@ -276,26 +377,42 @@ final class FileShelfWindowController: NSWindowController, NSTableViewDataSource
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
         guard FileShelf.shared.urls.indices.contains(row) else { return nil }
-        return FileShelf.shared.urls[row] as NSURL
+        let url = FileShelf.shared.urls[row]
+        return available.contains(url) ? url as NSURL : nil
+    }
+
+    private var transferItems: [URL] {
+        FileShelf.transferItems(displayedURLs, selection: tableView.selectedRowIndexes, available: available)
     }
 
     private func updateButtons() {
-        let hasItems = !FileShelf.shared.urls.isEmpty
-        let canReceive = browser?.currentLocation.folderURL != nil
-        copyButton.isEnabled = hasItems && canReceive
-        moveButton.isEnabled = hasItems && canReceive
-        removeButton.isEnabled = !tableView.selectedRowIndexes.isEmpty
+        let count = transferItems.count
+        let all = tableView.selectedRowIndexes.isEmpty
+        let enabled = count > 0 && browser != nil && destination != nil
+        countLabel.stringValue = String(format: L10n.text("%d items staged"), displayedURLs.count)
+        if !all && count == 0 { countLabel.stringValue = L10n.text("Selection unavailable") }
+        copyButton.title = String(format: L10n.text(all ? "Copy all (%d)" : "Copy selected (%d)"), count)
+        moveButton.title = String(format: L10n.text(all ? "Move all (%d)" : "Move selected (%d)"), count)
+        copyButton.isEnabled = enabled
+        moveButton.isEnabled = enabled
+        removeButton.isEnabled = !all
     }
 
     @objc private func addSelection(_ sender: Any?) { browser?.addSelectionToShelf(sender) }
     @objc private func clearShelf(_ sender: Any?) { FileShelf.shared.clear() }
     @objc private func removeSelected(_ sender: Any?) { FileShelf.shared.remove(at: tableView.selectedRowIndexes) }
-    @objc private func copyHere(_ sender: Any?) { browser?.acceptShelfItems(kind: .copy) }
-    @objc private func moveHere(_ sender: Any?) { browser?.acceptShelfItems(kind: .move) }
+    @objc private func copyHere(_ sender: Any?) { transfer(.copy) }
+    @objc private func moveHere(_ sender: Any?) { transfer(.move) }
+
+    private func transfer(_ kind: FileTransferKind) {
+        guard let destination else { return }
+        browser?.acceptShelfItems(transferItems, kind: kind, destination: destination)
+    }
 
     @objc private func openShelfItem(_ sender: Any?) {
         guard FileShelf.shared.urls.indices.contains(tableView.clickedRow) else { return }
         let url = FileShelf.shared.urls[tableView.clickedRow]
+        guard available.contains(url) else { reload(); return }
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
             browser?.navigate(to: url)

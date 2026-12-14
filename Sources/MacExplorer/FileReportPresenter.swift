@@ -2,6 +2,12 @@ import AppKit
 
 @MainActor
 enum FileReportPresenter {
+    static func remaining(_ summary: TransferSummary, in window: NSWindow?) {
+        present(title: L10n.text("View remaining items"), summary: summary.text,
+                output: summary.remaining.map(\.path).joined(separator: "\n"),
+                size: NSSize(width: 540, height: 220), in: window)
+    }
+
     static func checksums(_ values: [(url: URL, digest: String)], in window: NSWindow?) {
         present(
             title: L10n.text("SHA-256 Checksum"),

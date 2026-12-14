@@ -554,7 +554,9 @@ final class ExplorerWindowViewController: NSViewController,
 
     private func activateTab(_ tab: ExplorerTab, updateInterface: Bool) {
         guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        let changed = currentTab !== tab
         selectedIndex = index
+        if changed { notifyActiveBrowser(tab.browser) }
         if let visibleSide = side(for: tab) { activePane = visibleSide }
         if updateInterface {
             view.window?.title = tab.browser.locationTitle
@@ -670,6 +672,7 @@ final class ExplorerWindowViewController: NSViewController,
         }
         layoutTabBars()
         active.browser.focusBrowserContent()
+        notifyActiveBrowser(active.browser)
     }
 
     private func normalizeVisibleTabs(around active: ExplorerTab) {
@@ -1010,8 +1013,16 @@ final class ExplorerWindowViewController: NSViewController,
         activateTab(tab, updateInterface: true)
     }
 
+    private func notifyActiveBrowser(_ browser: MainViewController) {
+        guard isViewLoaded, let window = view.window else { return }
+        NotificationCenter.default.post(name: .explorerActiveBrowserChanged, object: window, userInfo: ["browser": browser])
+    }
+
     func browser(_ browser: MainViewController, didChangeTitle title: String) {
-        if currentTab?.browser === browser { view.window?.title = title }
+        if currentTab?.browser === browser {
+            view.window?.title = title
+            notifyActiveBrowser(browser)
+        }
         updateTabs()
     }
 }

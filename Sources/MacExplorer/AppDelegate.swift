@@ -830,15 +830,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
         }
         if menuItem.action == #selector(undoProxy(_:)) {
+            menuItem.title = L10n.text("Undo")
             if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
                 return editor.undoManager?.canUndo == true
             }
+            if let name = currentBrowser?.fileUndoTitle { menuItem.title += " · " + name }
             return currentBrowser?.canUndoFileOperation == true
         }
         if menuItem.action == #selector(redoProxy(_:)) {
+            menuItem.title = L10n.text("Redo")
             if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
                 return editor.undoManager?.canRedo == true
             }
+            if let name = currentBrowser?.fileRedoTitle { menuItem.title += " · " + name }
             return currentBrowser?.canRedoFileOperation == true
         }
         if menuItem.action == #selector(reopenClosedTab(_:)) {
