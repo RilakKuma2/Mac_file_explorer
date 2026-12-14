@@ -16,7 +16,7 @@ private struct ArchiveInputSnapshot {
     let totalBytes: Int64
     let fileSizes: [String: Int64]
 
-    static func measure(_ sources: [URL]) -> ArchiveInputSnapshot {
+    static func measure(_ sources: [URL], progress: Progress) -> ArchiveInputSnapshot? {
         guard let root = sources.first?.deletingLastPathComponent().standardizedFileURL else {
             return ArchiveInputSnapshot(totalBytes: 0, fileSizes: [:])
         }
@@ -51,6 +51,7 @@ private struct ArchiveInputSnapshot {
         }
 
         for source in sources {
+            guard !progress.isCancelled else { return nil }
             var isDirectory: ObjCBool = false
             guard manager.fileExists(atPath: source.path, isDirectory: &isDirectory) else { continue }
             if !isDirectory.boolValue {
@@ -61,9 +62,12 @@ private struct ArchiveInputSnapshot {
                 at: source,
                 includingPropertiesForKeys: Array(keys),
                 options: [],
-                errorHandler: { _, _ in true }
+                errorHandler: { _, _ in !progress.isCancelled }
             ) else { continue }
-            for case let child as URL in enumerator { addFile(child) }
+            for case let child as URL in enumerator {
+                guard !progress.isCancelled else { return nil }
+                addFile(child)
+            }
         }
         return ArchiveInputSnapshot(totalBytes: totalBytes, fileSizes: sizes)
     }
@@ -277,6 +281,7 @@ final class ArchiveOperationManager {
         let destination: URL
         let sources: [URL]
         let completion: (Result<Void, Error>) -> Void
+        let measurement = Progress(totalUnitCount: 1)
         var wasCancelled = false
         var output = Data()
         var lineBuffer = ""
@@ -325,7 +330,7 @@ final class ArchiveOperationManager {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self, weak operation] in
             guard let self, let operation else { return }
-            let snapshot = ArchiveInputSnapshot.measure(sources)
+            guard let snapshot = ArchiveInputSnapshot.measure(sources, progress: operation.measurement) else { return }
             DispatchQueue.main.async {
                 guard self.activeOperations[id] === operation, !operation.wasCancelled else { return }
                 operation.snapshot = snapshot
@@ -424,6 +429,7 @@ final class ArchiveOperationManager {
     private func cancel(id: UUID) {
         guard let operation = activeOperations[id], !operation.wasCancelled else { return }
         operation.wasCancelled = true
+        operation.measurement.cancel()
         operation.controller.markCancelling()
         if operation.process.isRunning {
             operation.process.terminate()

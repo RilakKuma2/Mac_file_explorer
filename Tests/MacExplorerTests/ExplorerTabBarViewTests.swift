@@ -23,10 +23,10 @@ struct ExplorerTabBarViewTests {
             #expect(close.superview === container)
             #expect(close.isDescendant(of: bar))
         }
-        close.sendAction(try #require(close.action), to: close.target)
+        close.sendAction(close.action, to: close.target)
         #expect(delegate.closedIndices == [1])
         bar.update(items: [second, first], activeTabID: second.id, visibleTabIDs: [second.id])
-        close.sendAction(try #require(close.action), to: close.target)
+        close.sendAction(close.action, to: close.target)
         #expect(delegate.closedIndices == [1, 0])
     }
 

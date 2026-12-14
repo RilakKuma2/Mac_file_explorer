@@ -1,6 +1,29 @@
 import Foundation
 import UniformTypeIdentifiers
 
+/// Resolution is shared across list, icon and selection copies. The cache
+/// never participates in equality or hashing, even after a background prefetch.
+private final class DeferredFileType: Hashable {
+    private let url: URL
+    private let lock = NSLock()
+    private var cached: URLResourceValues?
+
+    init(url: URL) { self.url = url }
+
+    var values: URLResourceValues {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached { return cached }
+        let resolved = (try? url.resourceValues(forKeys: [.localizedTypeDescriptionKey, .contentTypeKey]))
+            ?? URLResourceValues()
+        cached = resolved
+        return resolved
+    }
+
+    static func == (lhs: DeferredFileType, rhs: DeferredFileType) -> Bool { lhs.url == rhs.url }
+    func hash(into hasher: inout Hasher) { hasher.combine(url) }
+}
+
 struct FileItem: Hashable {
     let url: URL
     let pathKey: String
@@ -12,15 +35,21 @@ struct FileItem: Hashable {
     let isOnLocalVolume: Bool
     let modifiedAt: Date?
     let byteCount: Int64?
-    let kind: String
-    let contentType: UTType?
+    private let initialKind: String?
+    private let initialType: UTType?
+    private let deferredType: DeferredFileType?
+    var kind: String {
+        initialKind ?? deferredType?.values.localizedTypeDescription ?? L10n.text(isDirectory ? "Folder" : "File")
+    }
+    var contentType: UTType? { initialType ?? deferredType?.values.contentType }
     private(set) var tagNames: [String]
     private(set) var labelNumber: Int
 
     init(
         url: URL,
         resourceValues: URLResourceValues,
-        volumeIsLocalOverride: Bool? = nil
+        volumeIsLocalOverride: Bool? = nil,
+        deferTypeLookup: Bool = false
     ) {
         self.url = url
         self.pathKey = url.standardizedFileURL.path
@@ -32,11 +61,18 @@ struct FileItem: Hashable {
         self.isOnLocalVolume = volumeIsLocalOverride ?? resourceValues.volumeIsLocal ?? false
         self.modifiedAt = resourceValues.contentModificationDate
         self.byteCount = resourceValues.fileSize.map(Int64.init)
-        self.kind = resourceValues.localizedTypeDescription
-            ?? (self.isDirectory ? L10n.text("Folder") : L10n.text("File"))
-        self.contentType = resourceValues.contentType
+        self.initialKind = resourceValues.localizedTypeDescription
+        self.initialType = resourceValues.contentType
+        self.deferredType = deferTypeLookup ? DeferredFileType(url: url) : nil
         self.tagNames = resourceValues.tagNames ?? []
         self.labelNumber = resourceValues.labelNumber ?? 0
+    }
+
+    /// Local filters, recursive search and image actions must agree on type.
+    var isImage: Bool {
+        guard !isDirectory else { return false }
+        if let type = contentType, !type.isDynamic { return type.conforms(to: .image) }
+        return UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
     }
 
     var isExtractableArchive: Bool {
@@ -58,7 +94,12 @@ enum FileSortKey: Int, CaseIterable, Codable {
     case size
 }
 
-struct FileSortDescriptor {
+struct PreparedDirectory {
+    let items: [FileItem]
+    let sort: FileSortDescriptor
+}
+
+struct FileSortDescriptor: Equatable {
     var key: FileSortKey = .name
     var ascending = true
 

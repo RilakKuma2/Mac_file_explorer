@@ -39,7 +39,7 @@ enum MetadataInspector {
                 return sections
             }
 
-            if item.contentType?.conforms(to: .image) == true,
+            if item.isImage,
                let image = imageSection(for: item.url) {
                 sections.append(image)
             }

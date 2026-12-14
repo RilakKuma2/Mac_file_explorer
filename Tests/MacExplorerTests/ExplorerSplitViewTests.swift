@@ -113,6 +113,34 @@ struct ExplorerSplitViewTests {
         #expect(tabButtons(right).count == 1)
     }
 
+    @Test("Comparison order follows the physical panes even when the right pane is active")
+    func comparisonOrder() async throws {
+        let (window, controller) = fixture()
+        defer { window.contentViewController = nil }
+        let split = try paneSplit(in: controller)
+        let browsers = controller.children.compactMap { $0 as? MainViewController }
+        let left = try #require(browsers.first { $0.view.isDescendant(of: split.arrangedSubviews[0]) })
+        let right = try #require(browsers.first { $0.view.isDescendant(of: split.arrangedSubviews[1]) })
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        right.navigate(to: folder)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while right.currentLocation.folderURL != folder.standardizedFileURL, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(right.currentLocation.folderURL == folder.standardizedFileURL)
+        for side in ["right", "left"] {
+            controller.tabBar(try bar(side, in: controller), didSelect: 0)
+            let pair = try #require(controller.comparisonFolders)
+            #expect(pair.left == left.currentLocation.folderURL)
+            #expect(pair.right == right.currentLocation.folderURL)
+            #expect(pair.left != pair.right)
+        }
+        controller.toggleSplitView()
+        #expect(controller.comparisonFolders == nil)
+    }
+
     @Test("Only the left sidebar is mounted, including after toggles and changing tabs")
     func singleSidebar() throws {
         let (window, controller) = fixture()

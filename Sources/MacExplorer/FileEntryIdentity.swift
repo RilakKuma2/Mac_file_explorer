@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// Identity of the directory entry itself, including dangling symbolic links.
-struct FileEntryIdentity: Equatable {
+struct FileEntryIdentity: Hashable {
     let device: dev_t
     let inode: ino_t
 

@@ -109,6 +109,7 @@ final class MainViewController: NSViewController,
     private var searchWorkItem: DispatchWorkItem?
     private var searchLoadToken: DirectoryMetadataLoadToken?
     private var searchGeneration = 0
+    private var searchIncomplete = false
     private var isSearching = false
     private var directoryLoadGeneration = 0
     private var navigationLoadToken: DirectoryMetadataLoadToken?
@@ -125,6 +126,10 @@ final class MainViewController: NSViewController,
     private var tagMetadataLoadedPaths: Set<String> = []
     private var tagMetadataPendingPaths: Set<String> = []
     private var tagMetadataDesiredPaths: Set<String> = []
+    private var cancelDuplicateScan: (() -> Void)?
+    private var cancelComparison: (() -> Void)?
+    private var cancelChecksum: (() -> Void)?
+    private var tagResultToken: DirectoryMetadataLoadToken?
     private var tagQuery: NSMetadataQuery?
     private var tagQueryObservers: [NSObjectProtocol] = []
     private var sidebarWidthInitialized = false
@@ -255,6 +260,9 @@ final class MainViewController: NSViewController,
     }
 
     deinit {
+        cancelDuplicateScan?()
+        cancelComparison?()
+        cancelChecksum?()
         searchLoadToken?.cancel()
         navigationLoadToken?.cancel()
         tagMetadataLoadToken?.cancel()
@@ -706,7 +714,7 @@ final class MainViewController: NSViewController,
         selectURL: URL? = nil,
         selectURLs: [URL] = [],
         preservingSelection: Bool = false,
-        preparedItems: [FileItem]? = nil
+        preparedItems: PreparedDirectory? = nil
     ) {
         cancelSearch()
         stopTagQuery()
@@ -822,28 +830,46 @@ final class MainViewController: NSViewController,
         preservingSelection: Set<URL>
     ) {
         guard tagQuery === query, currentLocation == .tag(tag) else { return }
+        tagResultToken?.cancel()
+        let token = DirectoryMetadataLoadToken()
+        tagResultToken = token
         query.disableUpdates()
         var seen = Set<String>()
-        let items = query.results.compactMap { result -> FileItem? in
+        let paths = query.results.compactMap { result -> String? in
             guard let metadata = result as? NSMetadataItem,
                   let path = metadata.value(forAttribute: NSMetadataItemPathKey) as? String,
-                  seen.insert(path).inserted,
-                  let item = fileSystem.item(for: URL(fileURLWithPath: path)),
-                  showHiddenFiles || !item.isHidden else { return nil }
-            return item
+                  seen.insert(path).inserted else { return nil }
+            return path
         }
         query.enableUpdates()
-        fileListController.display(
-            items: items,
-            in: FileManager.default.homeDirectoryForCurrentUser,
-            preservingSelection: preservingSelection,
-            emptyTitle: L10n.text("No items have this tag.")
-        )
-        isSearching = query.isGathering
-        updateControls()
+        let hidden = showHiddenFiles
+        let root = FileManager.default.homeDirectoryForCurrentUser
+        let order = fileListController.preferredSort(for: root)
+        let service = fileSystem
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak query] in
+            var items: [FileItem] = []
+            for path in paths {
+                guard !token.isCancelled else { return }
+                if let item = service.item(for: URL(fileURLWithPath: path)), hidden || !item.isHidden {
+                    items.append(item)
+                }
+            }
+            let sorted = order.sort(items)
+            DispatchQueue.main.async { [weak self, weak query] in
+                guard let self, let query, self.tagQuery === query,
+                      self.tagResultToken === token, self.currentLocation == .tag(tag) else { return }
+                let selection = self.isSearching ? preservingSelection : Set(self.fileListController.selectedItems.map(\.url))
+                self.fileListController.display(items: sorted, in: root, preservingSelection: selection,
+                    emptyTitle: L10n.text("No items have this tag."), presorted: order)
+                self.isSearching = query.isGathering
+                self.updateControls()
+            }
+        }
     }
 
     private func stopTagQuery() {
+        tagResultToken?.cancel()
+        tagResultToken = nil
         tagQuery?.stop()
         tagQuery = nil
         tagQueryObservers.forEach(NotificationCenter.default.removeObserver)
@@ -875,7 +901,7 @@ final class MainViewController: NSViewController,
         restoredQuery: String = "",
         restoredSelection: [URL] = [],
         restoredHistoryIndex: Int? = nil,
-        preparedItems: [FileItem]? = nil
+        preparedItems: PreparedDirectory? = nil
     ) {
         navigationLoadToken?.cancel()
         navigationLoadToken = nil
@@ -891,13 +917,14 @@ final class MainViewController: NSViewController,
             InputDiagnostics.log("navigation started")
             let showHidden = showHiddenFiles
             let service = fileSystem
+            let order = fileListController.preferredSort(for: directory)
             breadcrumbBar.endEditing()
             // Acknowledge the requested destination without bouncing the
             // highlight back to the page retained during enumeration.
             sidebarController.select(location: location)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let result = Result {
-                    try service.contents(of: directory, showHidden: showHidden,
+                    try service.prepare(directory, showHidden: showHidden, sort: order,
                         shouldContinue: { !token.isCancelled })
                 }
                 let enumerationMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1_000
@@ -916,16 +943,16 @@ final class MainViewController: NSViewController,
                         return
                     }
                     switch result {
-                    case .success(let items):
+                    case .success(let prepared):
                         let presentationStarted = ProcessInfo.processInfo.systemUptime
                         self.setLocation(location, addToHistory: addToHistory,
                             selectURL: selectURL, restoredQuery: restoredQuery,
                             restoredSelection: restoredSelection,
-                            restoredHistoryIndex: restoredHistoryIndex, preparedItems: items)
+                            restoredHistoryIndex: restoredHistoryIndex, preparedItems: prepared)
                         let presentationMilliseconds = (ProcessInfo.processInfo.systemUptime - presentationStarted) * 1_000
                         let elapsedMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1_000
-                        NavigationDiagnostics.logger.notice("Navigation displayed: request=\(requestID, privacy: .public) items=\(items.count) totalMS=\(elapsedMilliseconds) presentationMS=\(presentationMilliseconds)")
-                        InputDiagnostics.log("navigation displayed items=\(items.count) totalMS=\(Int(elapsedMilliseconds)) presentationMS=\(Int(presentationMilliseconds))")
+                        NavigationDiagnostics.logger.notice("Navigation displayed: request=\(requestID, privacy: .public) items=\(prepared.items.count) totalMS=\(elapsedMilliseconds) presentationMS=\(presentationMilliseconds)")
+                        InputDiagnostics.log("navigation displayed items=\(prepared.items.count) totalMS=\(Int(elapsedMilliseconds)) presentationMS=\(Int(presentationMilliseconds))")
                     case .failure(let error):
                         NavigationDiagnostics.logger.error("Navigation failed: request=\(requestID, privacy: .public) code=\((error as NSError).code)")
                         self.sidebarController.select(location: self.currentLocation)
@@ -995,7 +1022,7 @@ final class MainViewController: NSViewController,
         selectURL: URL? = nil,
         selectURLs: [URL] = [],
         preservingSelection: Bool = false,
-        preparedItems: [FileItem]? = nil
+        preparedItems: PreparedDirectory? = nil
     ) {
         guard case .folder = currentLocation else {
             if case let .tag(tag) = currentLocation {
@@ -1054,7 +1081,7 @@ final class MainViewController: NSViewController,
         }
         updateControls()
 
-        let complete: (Result<[FileItem], Error>) -> Void = { [weak self] result in
+        let complete: (Result<PreparedDirectory, Error>) -> Void = { [weak self] result in
                 guard let self,
                       generation == self.directoryLoadGeneration,
                       !self.isSearching,
@@ -1062,7 +1089,8 @@ final class MainViewController: NSViewController,
                       self.currentLocation.folderURL?.standardizedFileURL == directory else { return }
                 self.directoryLoadInProgressPath = nil
                 switch result {
-                case .success(var items):
+                case .success(let prepared):
+                    var items = prepared.items
                     if refreshesCurrentListing {
                         items = self.fileListController.carryingOverTagMetadata(items, in: directory)
                         if self.fileListController.isDisplaying(items, in: directory) {
@@ -1076,10 +1104,10 @@ final class MainViewController: NSViewController,
                             // a click made while the folder was being re-read
                             // must not be reverted to the older selection.
                             let selection = Set(self.fileListController.selectedItems.map(\.url))
-                            self.fileListController.display(items: items, in: directory, preservingSelection: selection)
+                            self.fileListController.display(items: items, in: directory, preservingSelection: selection, presorted: prepared.sort)
                         }
                     } else {
-                        self.fileListController.display(items: items, in: directory)
+                        self.fileListController.display(items: items, in: directory, presorted: prepared.sort)
                     }
                     if !requestedSelection.isEmpty {
                         self.fileListController.select(urls: requestedSelection)
@@ -1119,10 +1147,11 @@ final class MainViewController: NSViewController,
         if let preparedItems {
             complete(.success(preparedItems))
         } else {
+            let order = fileListController.preferredSort(for: directory)
             let service = fileSystem
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = Result {
-                    try service.contents(of: directory, showHidden: showHidden,
+                    try service.prepare(directory, showHidden: showHidden, sort: order,
                         shouldContinue: { !metadataToken.isCancelled })
                 }
                 DispatchQueue.main.async { complete(result) }
@@ -1262,6 +1291,8 @@ final class MainViewController: NSViewController,
         }
         if isSearching {
             statusLabel.stringValue += " · " + L10n.text("Searching") + "…"
+        } else if searchIncomplete {
+            statusLabel.stringValue += " · " + L10n.text("Incomplete scan")
         } else if directoryLoadInProgressPath != nil {
             statusLabel.stringValue += " · " + L10n.text("Loading") + "…"
         }
@@ -1450,7 +1481,7 @@ final class MainViewController: NSViewController,
         }
     }
 
-    private func present(error: Error) {
+    func present(error: Error) {
         let nsError = error as NSError
         let permissionDenied = (nsError.domain == NSCocoaErrorDomain && [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(nsError.code))
             || (nsError.domain == NSPOSIXErrorDomain && [EACCES, EPERM].contains(Int32(nsError.code)))
@@ -1893,14 +1924,17 @@ final class MainViewController: NSViewController,
         guard let root = currentLocation.folderURL else { return }
         statusLabel.stringValue = L10n.text("Finding duplicate files") + "…"
         let includeHidden = showHiddenFiles
+        cancelDuplicateScan?()
         let operation = Task.detached(priority: .userInitiated) {
             DuplicateFinderService.find(in: root, showHidden: includeHidden)
         }
+        cancelDuplicateScan = { operation.cancel() }
         Task { @MainActor [weak self] in
             let report = await operation.value
-            guard let self else { return }
+            guard let self, !operation.isCancelled else { return }
+            self.cancelDuplicateScan = nil
             self.updateControls()
-            self.presentDuplicateReport(report, root: root)
+            FileReportPresenter.duplicates(report, root: root, in: self.view.window)
         }
     }
 
@@ -2321,15 +2355,18 @@ final class MainViewController: NSViewController,
         let urls = fileListController.selectedItems.filter { !$0.isDirectory }.map(\.url)
         guard !urls.isEmpty else { return }
         statusLabel.stringValue = L10n.text("Calculating checksum") + "…"
+        cancelChecksum?()
         let operation = Task.detached(priority: .userInitiated) {
             Result { try ChecksumService.sha256(for: urls) }
         }
+        cancelChecksum = { operation.cancel() }
         Task { @MainActor [weak self] in
             let result = await operation.value
-            guard let self else { return }
+            guard let self, !operation.isCancelled else { return }
+            self.cancelChecksum = nil
             self.updateControls()
             switch result {
-            case .success(let values): self.presentChecksumResults(values)
+            case .success(let values): FileReportPresenter.checksums(values, in: self.view.window)
             case .failure(let error): self.present(error: error)
             }
         }
@@ -2497,147 +2534,19 @@ final class MainViewController: NSViewController,
         }
     }
 
-    @objc func rotateImagesLeft(_ sender: Any?) { rotateSelectedImages(clockwise: false) }
-    @objc func rotateImagesRight(_ sender: Any?) { rotateSelectedImages(clockwise: true) }
-
-    private func rotateSelectedImages(clockwise: Bool) {
-        let urls = selectedImageURLs
-        guard !urls.isEmpty else { return }
-        runImageQuickAction(selectURL: urls.first) {
-            for url in urls { try ImageQuickActionService.shared.rotate(url, clockwise: clockwise) }
-        }
-    }
-
-    @objc func markupImage(_ sender: Any?) {
-        guard let url = selectedImageURLs.first else { return }
-        guard let preview = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Preview") else {
-            NSWorkspace.shared.open(url)
-            return
-        }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        NSWorkspace.shared.open([url], withApplicationAt: preview, configuration: configuration) { [weak self] _, error in
-            if let error { DispatchQueue.main.async { self?.present(error: error) } }
-        }
-    }
-
-    @objc func createPDFFromImages(_ sender: Any?) {
-        let urls = selectedImageURLs
-        guard !urls.isEmpty else { return }
-        let parent = urls[0].deletingLastPathComponent()
-        let preferredName = urls.count == 1
-            ? urls[0].deletingPathExtension().lastPathComponent + ".pdf"
-            : L10n.text("Images.pdf")
-        var destination: URL?
-        runImageQuickAction(selectURLProvider: { destination }) { [fileSystem] in
-            let url = fileSystem.uniqueDestination(named: preferredName, in: parent, preservingExtension: true)
-            destination = url
-            try ImageQuickActionService.shared.createPDF(from: urls, at: url)
-        }
-    }
-
-    @objc func convertImages(_ sender: Any?) {
-        let urls = selectedImageURLs
-        guard !urls.isEmpty else { return }
-
-        let formats = ImageConversionFormat.allCases
-        let sizes = ImageConversionSize.allCases
-        let formatPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        formatPopup.addItems(withTitles: formats.map(\.title))
-        let sizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        sizePopup.addItems(withTitles: sizes.map(\.title))
-        let metadata = NSButton(checkboxWithTitle: L10n.text("Preserve Metadata"), target: nil, action: nil)
-        metadata.state = .on
-        let grid = NSGridView(views: [
-            [NSTextField(labelWithString: L10n.text("Format")), formatPopup],
-            [NSTextField(labelWithString: L10n.text("Image Size")), sizePopup]
-        ])
-        grid.columnSpacing = 12
-        grid.rowSpacing = 8
-        let accessory = NSStackView(views: [grid, metadata])
-        accessory.orientation = .vertical
-        accessory.alignment = .leading
-        accessory.spacing = 10
-        accessory.frame = NSRect(x: 0, y: 0, width: 330, height: 82)
-
-        let alert = NSAlert()
-        alert.messageText = L10n.text("Convert Image")
-        alert.informativeText = urls.count == 1
-            ? urls[0].lastPathComponent
-            : String(format: L10n.text("%d images selected"), urls.count)
-        alert.addButton(withTitle: L10n.text("Convert"))
-        alert.addButton(withTitle: L10n.text("Cancel"))
-        alert.accessoryView = accessory
-
-        let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self else { return }
-            let format = formats[max(0, formatPopup.indexOfSelectedItem)]
-            let size = sizes[max(0, sizePopup.indexOfSelectedItem)]
-            let preserveMetadata = metadata.state == .on
-            var firstDestination: URL?
-            self.runImageQuickAction(selectURLProvider: { firstDestination }) {
-                for url in urls {
-                    let name = url.deletingPathExtension().lastPathComponent + "." + format.pathExtension
-                    let destination = self.fileSystem.uniqueDestination(named: name, in: url.deletingLastPathComponent(), preservingExtension: true)
-                    if firstDestination == nil { firstDestination = destination }
-                    try ImageQuickActionService.shared.convert(
-                        url,
-                        to: destination,
-                        format: format,
-                        size: size,
-                        preserveMetadata: preserveMetadata
-                    )
-                }
-            }
-        }
-        if let window = view.window { alert.beginSheetModal(for: window, completionHandler: completion) }
-        else { completion(alert.runModal()) }
-    }
-
-    @objc func removeImageBackgrounds(_ sender: Any?) {
-        let urls = selectedImageURLs
-        guard !urls.isEmpty else { return }
-        var firstDestination: URL?
-        runImageQuickAction(selectURLProvider: { firstDestination }) {
-            for url in urls {
-                let name = url.deletingPathExtension().lastPathComponent + L10n.text(" Background Removed") + ".png"
-                let destination = self.fileSystem.uniqueDestination(named: name, in: url.deletingLastPathComponent(), preservingExtension: true)
-                if firstDestination == nil { firstDestination = destination }
-                try ImageQuickActionService.shared.removeBackground(from: url, to: destination)
-            }
-        }
-    }
-
-    @objc func customizeQuickActions(_ sender: Any?) {
-        let candidates = [
-            "x-apple.systempreferences:com.apple.ExtensionsPreferences?QuickActions",
-            "x-apple.systempreferences:com.apple.ExtensionsPreferences"
-        ]
-        for candidate in candidates {
-            if let url = URL(string: candidate), NSWorkspace.shared.open(url) { return }
-        }
-    }
-
-    private var selectedImageURLs: [URL] {
+    var selectedImageURLs: [URL] {
         fileListController.selectedItems.compactMap {
-            $0.contentType?.conforms(to: .image) == true ? $0.url : nil
+            $0.isImage ? $0.url : nil
         }
     }
 
-    private func runImageQuickAction(selectURL: URL?, operation: @escaping () throws -> Void) {
-        runImageQuickAction(selectURLProvider: { selectURL }, operation: operation)
-    }
-
-    private func runImageQuickAction(
-        selectURLProvider: @escaping () -> URL?,
-        operation: @escaping () throws -> Void
-    ) {
+    func runImageQuickAction(_ operation: @escaping () throws -> URL?) {
         let generation = locationGeneration
         FileOperationManager.shared.performSerializedMutation(operation) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success:
-                if generation == self.locationGeneration { self.loadDirectory(selectURL: selectURLProvider()) }
+            case .success(let selection):
+                if generation == self.locationGeneration { self.loadDirectory(selectURL: selection) }
             case .failure(let error):
                 self.present(error: error)
             }
@@ -2841,7 +2750,20 @@ final class MainViewController: NSViewController,
         let expectedPasteboardChangeCount = clearPasteboardOnSuccess
             ? NSPasteboard.general.changeCount
             : nil
-        let conflicts = TransferConflicts(sources: urls, destination: normalizedDestination)
+        FileOperationManager.shared.performSerializedMutation({
+            TransferConflicts(sources: urls, destination: normalizedDestination)
+        }) { [weak self] result in
+            guard let self, case let .success(conflicts) = result else { return }
+            self.resolveConflicts(conflicts, kind: kind, urls: urls, destination: normalizedDestination,
+                clearPasteboardOnSuccess: clearPasteboardOnSuccess,
+                expectedPasteboardChangeCount: expectedPasteboardChangeCount, onTransferResult: onTransferResult)
+        }
+    }
+
+    private func resolveConflicts(_ conflicts: TransferConflicts, kind: FileTransferKind, urls: [URL],
+                                  destination normalizedDestination: URL, clearPasteboardOnSuccess: Bool,
+                                  expectedPasteboardChangeCount: Int?,
+                                  onTransferResult: ((FileTransferResult) -> Void)?) {
         if !conflicts.existing.isEmpty, let window = view.window {
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -3043,102 +2965,23 @@ final class MainViewController: NSViewController,
     }
 
     @objc func comparePanes(_ sender: Any?) {
-        guard let left = currentLocation.folderURL,
-              let right = otherBrowser?.currentLocation.folderURL else { return }
+        guard let windowController = view.window?.contentViewController as? ExplorerWindowViewController,
+              let (left, right) = windowController.comparisonFolders else { return }
         statusLabel.stringValue = L10n.text("Comparing folders") + "…"
+        cancelComparison?()
         let operation = Task.detached(priority: .userInitiated) {
             FolderComparisonService.compare(left: left, right: right)
         }
+        cancelComparison = { operation.cancel() }
         Task { @MainActor [weak self] in
             let report = await operation.value
-            guard let self else { return }
+            guard let self, !operation.isCancelled else { return }
+            self.cancelComparison = nil
             self.updateControls()
-            self.presentComparisonReport(report, left: left, right: right)
+            guard let controller = self.view.window?.contentViewController as? ExplorerWindowViewController,
+                  let current = controller.comparisonFolders, current == (left, right) else { return }
+            FileReportPresenter.comparison(report, left: left, right: right, in: self.view.window)
         }
-    }
-
-    private func presentChecksumResults(_ values: [(url: URL, digest: String)]) {
-        let output = values.map { "\($0.digest)  \($0.url.lastPathComponent)" }.joined(separator: "\n")
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 540, height: 190))
-        textView.string = output
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        let scrollView = NSScrollView(frame: textView.frame)
-        scrollView.documentView = textView
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
-        scrollView.autohidesScrollers = true
-
-        let alert = NSAlert()
-        alert.messageText = L10n.text("SHA-256 Checksum")
-        alert.informativeText = String(format: L10n.text("Calculated checksums for %d items."), values.count)
-        alert.addButton(withTitle: L10n.text("Copy"))
-        alert.addButton(withTitle: L10n.text("Done"))
-        alert.accessoryView = scrollView
-        let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .alertFirstButtonReturn else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(output, forType: .string)
-        }
-        if let window = view.window { alert.beginSheetModal(for: window, completionHandler: completion) }
-        else { completion(alert.runModal()) }
-    }
-
-    private func presentComparisonReport(_ report: FolderComparisonReport, left: URL, right: URL) {
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 620, height: 300))
-        textView.string = "\(L10n.text("Left")): \(left.path)\n\(L10n.text("Right")): \(right.path)\n\n\(report.text)"
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        let scrollView = NSScrollView(frame: textView.frame)
-        scrollView.documentView = textView
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
-        scrollView.autohidesScrollers = true
-
-        let alert = NSAlert()
-        alert.messageText = L10n.text("Folder Comparison")
-        alert.informativeText = report.summary
-        alert.addButton(withTitle: L10n.text("Copy"))
-        alert.addButton(withTitle: L10n.text("Done"))
-        alert.accessoryView = scrollView
-        let output = textView.string
-        let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .alertFirstButtonReturn else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(output, forType: .string)
-        }
-        if let window = view.window { alert.beginSheetModal(for: window, completionHandler: completion) }
-        else { completion(alert.runModal()) }
-    }
-
-    private func presentDuplicateReport(_ report: DuplicateFinderReport, root: URL) {
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 620, height: 320))
-        textView.string = "\(L10n.text("Location")): \(root.path)\n\(L10n.text("Scanned files")): \(report.scannedFileCount)\n\n\(report.text)"
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        let scrollView = NSScrollView(frame: textView.frame)
-        scrollView.documentView = textView
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
-        scrollView.autohidesScrollers = true
-
-        let alert = NSAlert()
-        alert.messageText = L10n.text("Duplicate Files")
-        alert.informativeText = report.summary
-        alert.addButton(withTitle: L10n.text("Copy"))
-        alert.addButton(withTitle: L10n.text("Done"))
-        alert.accessoryView = scrollView
-        let output = textView.string
-        let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .alertFirstButtonReturn else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(output, forType: .string)
-        }
-        if let window = view.window { alert.beginSheetModal(for: window, completionHandler: completion) }
-        else { completion(alert.runModal()) }
     }
 
     @objc func paste(_ sender: Any?) {
@@ -3468,14 +3311,18 @@ final class MainViewController: NSViewController,
         )
         updateControls()
         let showHidden = showHiddenFiles
+        let order = fileListController.preferredSort(for: rootURL)
+        let service = fileSystem
         let workItem = DispatchWorkItem { [weak self, searchToken] in
-            guard let self, !searchToken.isCancelled else { return }
-            let results = self.fileSystem.search(
+            guard !searchToken.isCancelled else { return }
+            let report = service.searchReport(
                 in: rootURL,
                 query: query,
                 showHidden: showHidden,
                 shouldContinue: { !searchToken.isCancelled }
             )
+            guard !searchToken.isCancelled else { return }
+            let results = order.sort(report.items)
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       !searchToken.isCancelled,
@@ -3486,12 +3333,22 @@ final class MainViewController: NSViewController,
                 self.searchWorkItem = nil
                 self.searchLoadToken = nil
                 self.isSearching = false
+                if let invalid = report.invalidFilter {
+                    self.fileListController.showFailure(
+                        title: String(format: L10n.text("Invalid search filter: %@"), invalid),
+                        detail: L10n.text("Try a different name or filter.")
+                    )
+                    self.updateControls()
+                    return
+                }
+                self.searchIncomplete = report.incomplete
                 self.watcher.stop()
                 self.fileListController.display(
                     items: results,
                     in: rootURL,
-                    emptyTitle: L10n.text("No items match your search."),
-                    emptyDetail: L10n.text("Try a different name or filter.")
+                    emptyTitle: report.incomplete ? L10n.text("Incomplete scan") : L10n.text("No items match your search."),
+                    emptyDetail: L10n.text("Try a different name or filter."),
+                    presorted: order
                 )
                 if let pending = self.pendingDirectorySelection,
                    pending.directory.standardizedFileURL == rootURL.standardizedFileURL {
@@ -3506,6 +3363,7 @@ final class MainViewController: NSViewController,
     }
 
     private func cancelSearch() {
+        searchIncomplete = false
         searchLoadToken?.cancel()
         searchLoadToken = nil
         searchWorkItem?.cancel()

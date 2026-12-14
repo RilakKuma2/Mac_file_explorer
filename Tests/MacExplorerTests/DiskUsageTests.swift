@@ -101,4 +101,21 @@ struct DiskUsageTests {
             #expect(alert.buttons[1].keyEquivalent == "\u{1b}")
         }
     }
+
+    @Test("Hard links retain both names while contributing to the map only once")
+    func linkedFileAccounting() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: root) }
+        let file = root.appendingPathComponent("first")
+        try Data(repeating: 77, count: 1_048_576).write(to: file)
+        let before = try DiskUsageScanner.scan(root) { _, _ in }
+        try manager.linkItem(at: file, to: root.appendingPathComponent("second"))
+        let after = try DiskUsageScanner.scan(root) { _, _ in }
+        #expect(after.byteCount == before.byteCount)
+        #expect(Set(after.children.map(\.name)) == ["first", "second"])
+        #expect(after.children.filter(\.isRepeatedHardLink).count == 1)
+        #expect(after.children.allSatisfy { $0.byteCount == before.children.first?.byteCount })
+    }
 }

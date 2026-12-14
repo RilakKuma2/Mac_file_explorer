@@ -30,6 +30,8 @@ struct DiskUsageNode: Sendable {
     fileprivate let storagePath: DiskUsagePath
     var url: URL { storagePath.url }
     let byteCount: Int64
+    let isRepeatedHardLink: Bool
+    var accountedBytes: Int64 { isRepeatedHardLink ? 0 : byteCount }
     let isDirectory: Bool
     let children: [DiskUsageNode]
 
@@ -38,8 +40,10 @@ struct DiskUsageNode: Sendable {
                   isDirectory: isDirectory, children: children)
     }
 
-    fileprivate init(storagePath: DiskUsagePath, byteCount: Int64, isDirectory: Bool, children: [DiskUsageNode]) {
+    fileprivate init(storagePath: DiskUsagePath, byteCount: Int64, isDirectory: Bool, children: [DiskUsageNode],
+                     isRepeatedHardLink: Bool = false) {
         self.storagePath = storagePath
+        self.isRepeatedHardLink = isRepeatedHardLink
         self.byteCount = byteCount
         self.isDirectory = isDirectory
         self.children = children
@@ -57,6 +61,7 @@ enum DiskUsageScanner {
         var url: URL { storagePath.url }
         let isDirectory: Bool
         let isSymbolicLink: Bool
+        let isRepeatedHardLink: Bool
         let ownByteCount: Int64
         var byteCount: Int64
         var childrenByteCount: Int64 = 0
@@ -66,7 +71,7 @@ enum DiskUsageScanner {
         func addChild(_ child: MutableNode) {
             child.parent = self
             children.append(child)
-            adjustChildrenSize(by: child.byteCount)
+            if !child.isRepeatedHardLink { adjustChildrenSize(by: child.byteCount) }
         }
 
         private func adjustChildrenSize(by delta: Int64) {
@@ -76,7 +81,8 @@ enum DiskUsageScanner {
             if byteCount != oldSize { parent?.adjustChildrenSize(by: byteCount - oldSize) }
         }
 
-        init(url: URL, values: URLResourceValues?, parentPath: DiskUsagePath? = nil) {
+        init(url: URL, values: URLResourceValues?, parentPath: DiskUsagePath? = nil, isRepeatedHardLink: Bool = false) {
+            self.isRepeatedHardLink = isRepeatedHardLink
             // Enumerator URLs cache resource dictionaries. Retain only the path.
             storagePath = parentPath.map { DiskUsagePath(name: url.lastPathComponent, parent: $0) }
                 ?? DiskUsagePath(root: url)
@@ -108,13 +114,13 @@ enum DiskUsageScanner {
             }
             let measuredByteCount = max(
                 ownByteCount,
-                childSnapshots.reduce(Int64(0)) { $0 &+ $1.byteCount }
+                childSnapshots.reduce(Int64(0)) { $0 &+ $1.accountedBytes }
             )
             return DiskUsageNode(
                 storagePath: storagePath,
                 byteCount: measuredByteCount,
                 isDirectory: isDirectory,
-                children: childSnapshots
+                children: childSnapshots, isRepeatedHardLink: isRepeatedHardLink
             )
         }
 
@@ -126,13 +132,15 @@ enum DiskUsageScanner {
                 visible.append(child.progressSnapshot(budget: &budget))
             }
             return DiskUsageNode(storagePath: storagePath, byteCount: byteCount,
-                isDirectory: isDirectory, children: visible)
+                isDirectory: isDirectory, children: visible, isRepeatedHardLink: isRepeatedHardLink)
         }
     }
 
     private static let keys: Set<URLResourceKey> = [
         .isDirectoryKey,
         .isSymbolicLinkKey,
+        .isRegularFileKey,
+        .linkCountKey,
         .fileSizeKey,
         .fileAllocatedSizeKey,
         .totalFileAllocatedSizeKey
@@ -143,6 +151,8 @@ enum DiskUsageScanner {
         onProgress: @escaping @Sendable (DiskUsageNode, Int) -> Void
     ) throws -> DiskUsageNode {
         let root = MutableNode(url: url, values: try? url.resourceValues(forKeys: keys))
+        // Keep both paths in the tree, but charge shared storage only once per scan.
+        var linkedFiles: Set<FileEntryIdentity> = []
         var scannedItemCount = 0
         var lastPublishTime = Date.distantPast
 
@@ -176,7 +186,13 @@ enum DiskUsageScanner {
                 guard let childURL = enumerator.nextObject() as? URL else { return nil }
                 let values = try? childURL.resourceValues(forKeys: keys)
                 if values?.isDirectory == true { enumerator.skipDescendants() }
-                return MutableNode(url: childURL, values: values, parentPath: node.storagePath)
+                var repeated = false
+                if values?.isRegularFile == true, values?.linkCount != 1,
+                   let identity = FileEntryIdentity(at: childURL) {
+                    repeated = !linkedFiles.insert(identity).inserted
+                }
+                return MutableNode(url: childURL, values: values, parentPath: node.storagePath,
+                                   isRepeatedHardLink: repeated)
             }) {
                 try Task.checkCancellation()
                 node.addChild(child)
@@ -632,7 +648,7 @@ final class DiskTreemapView: NSView {
         guard !nodes.isEmpty else { return [] }
         var sums: [Double] = [0]
         sums.reserveCapacity(nodes.count + 1)
-        for node in nodes { sums.append(sums.last! + Double(max(1, node.byteCount))) }
+        for node in nodes { sums.append(sums.last! + Double(max(1, node.accountedBytes))) }
         var pending: [(Range<Int>, NSRect)] = [(nodes.indices, rect)]
         var result: [(DiskUsageNode, NSRect)] = []
         result.reserveCapacity(nodes.count)

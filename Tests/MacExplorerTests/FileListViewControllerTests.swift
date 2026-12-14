@@ -767,4 +767,47 @@ struct FileListViewControllerTests {
         }
         return (directory, FileSortDescriptor().sort(items))
     }
+
+    @MainActor
+    @Test("Only the newest large-list query is presented")
+    func supersededFilter() async throws {
+        let fixture = try makeFileFixture(names: (0..<1001).map { "sample-\($0).txt" })
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let controller = FileListViewController()
+        _ = controller.view
+        controller.display(items: fixture.items, in: fixture.directory)
+        controller.setFilter("sample-1")
+        controller.setFilter("sample-999.txt")
+        for _ in 0..<200 {
+            if controller.visibleItems.count == 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(controller.visibleItems.map(\.name) == ["sample-999.txt"])
+        controller.setFilter("")
+        controller.display(items: [fixture.items[0]], in: fixture.directory)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(controller.visibleItems.count == 1)
+    }
+
+    @Test("An inaccessible subtree yields a lower bound, never an exact folder size")
+    func incompleteSize() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let locked = root.appendingPathComponent("locked")
+        try manager.createDirectory(at: locked, withIntermediateDirectories: true)
+        defer {
+            try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            try? manager.removeItem(at: root)
+        }
+        try Data("ok".utf8).write(to: root.appendingPathComponent("visible"))
+        try Data(repeating: 1, count: 9_999).write(to: locked.appendingPathComponent("hidden"))
+        #expect(FolderSizeCalculator.logicalSize(of: root) == 10_001)
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        guard !manager.isReadableFile(atPath: locked.path) else { return }
+        let measurement = try #require(FolderSizeCalculator.measure(of: root))
+        #expect(measurement.incomplete)
+        #expect(measurement.bytes == 2)
+        #expect(measurement.display(using: ByteCountFormatter()).hasPrefix("≥ "))
+        #expect(FolderSizeCalculator.logicalSize(of: root) == nil)
+    }
 }

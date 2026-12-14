@@ -11,7 +11,7 @@ final class FileContentViewerWindowController: NSWindowController, NSWindowDeleg
     private let statusLabel = NSTextField(labelWithString: "")
     private var data = Data()
     private var fileSize: Int64 = 0
-    private var likelyBinary = false
+    private var renderTask: Task<Void, Never>?
 
     static func present(url: URL) {
         let controller = FileContentViewerWindowController(url: url)
@@ -41,6 +41,7 @@ final class FileContentViewerWindowController: NSWindowController, NSWindowDeleg
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func windowWillClose(_ notification: Notification) {
+        renderTask?.cancel()
         Self.retainedControllers.removeValue(forKey: ObjectIdentifier(self))
     }
 
@@ -135,8 +136,8 @@ final class FileContentViewerWindowController: NSWindowController, NSWindowDeleg
                 case let .success((data, size)):
                     self.data = data
                     self.fileSize = size
-                    self.likelyBinary = data.prefix(8_192).contains(0)
-                    self.modeControl.selectedSegment = self.likelyBinary ? 1 : 0
+                    let binary = !FileContentPreview.hasUTF16BOM(data) && data.prefix(8_192).contains(0)
+                    self.modeControl.selectedSegment = binary ? 1 : 0
                     self.render()
                 case let .failure(error):
                     self.textView.string = error.localizedDescription
@@ -149,43 +150,30 @@ final class FileContentViewerWindowController: NSWindowController, NSWindowDeleg
     @objc private func changeMode(_ sender: Any?) { render() }
 
     private func render() {
-        if modeControl.selectedSegment == 1 {
-            textView.string = hexDump(data.prefix(Self.hexLimit))
-        } else {
-            textView.string = decodedText(data)
+        renderTask?.cancel()
+        let hex = modeControl.selectedSegment == 1
+        let bytes = hex ? data.prefix(Self.hexLimit) : data
+        let truncated = bytes.count < fileSize
+        statusLabel.stringValue = L10n.text("Loading") + "…"
+        renderTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let text = hex ? FileContentPreview.hexDump(bytes) : FileContentPreview.decode(bytes, truncated: truncated)
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                self.showPreview(text, shownCount: bytes.count)
+            }
         }
+    }
+
+    private func showPreview(_ text: String, shownCount: Int) {
+        textView.string = text
         textView.scrollToBeginningOfDocument(nil)
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
-        let shownCount = modeControl.selectedSegment == 1 ? min(data.count, Self.hexLimit) : data.count
         let shown = formatter.string(fromByteCount: Int64(shownCount))
         let total = formatter.string(fromByteCount: fileSize)
         statusLabel.stringValue = shownCount < fileSize
             ? String(format: L10n.text("Showing first %@ of %@"), shown, total)
             : String(format: L10n.text("%@ total"), total)
-    }
-
-    private func decodedText(_ data: Data) -> String {
-        if let text = String(data: data, encoding: .utf8) { return text }
-        if let text = String(data: data, encoding: .utf16) { return text }
-        if let text = String(data: data, encoding: .isoLatin1) { return text }
-        return L10n.text("This file cannot be decoded as text. Switch to Hex view.")
-    }
-
-    private func hexDump(_ bytes: Data.SubSequence) -> String {
-        let data = Data(bytes)
-        var lines: [String] = []
-        lines.reserveCapacity((data.count + 15) / 16)
-        for offset in stride(from: 0, to: data.count, by: 16) {
-            let end = min(data.count, offset + 16)
-            let slice = data[offset..<end]
-            let hex = slice.map { String(format: "%02X", $0) }.joined(separator: " ")
-                .padding(toLength: 47, withPad: " ", startingAt: 0)
-            let ascii = slice.map { byte -> Character in
-                (32...126).contains(byte) ? Character(UnicodeScalar(byte)) : "."
-            }
-            lines.append(String(format: "%08X  %@  %@", offset, hex, String(ascii)))
-        }
-        return lines.joined(separator: "\n")
     }
 }

@@ -607,3 +607,15 @@
 "The downloaded update is not newer than this version." = "받은 업데이트가 현재 버전보다 새롭지 않습니다.";
 "The downloaded update is not signed by the same developer as this copy, so it was not installed." = "받은 업데이트의 서명이 현재 앱과 달라 설치하지 않았습니다.";
 "OK" = "확인";
+
+"A folder or repeated name prevents replacement. Keep both or skip conflicting items." = "폴더 또는 중복된 이름이 있어 대치할 수 없습니다. 둘 다 유지하거나 충돌하는 항목을 건너뛰세요.";
+"An existing folder cannot be replaced safely." = "기존 폴더를 안전하게 대치할 수 없습니다.";
+"Could not compare %d items." = "%d개 항목을 비교할 수 없습니다.";
+"Drag outside the window to open in a new window" = "창 밖으로 드래그하여 새 창에서 열기";
+"Found %d duplicate groups containing %d files. Logical duplicate size: %@." = "중복 파일 %d그룹에서 파일 %d개를 찾았습니다. 중복된 데이터의 논리적 크기는 %@입니다.";
+"Incomplete comparison" = "일부 항목을 비교하지 못했습니다";
+"Incomplete scan" = "일부 항목만 검사했습니다";
+"Rotating this image would discard additional pages or frames." = "이 이미지를 회전하면 다른 페이지나 프레임이 사라집니다.";
+"Verifying update…" = "업데이트 검증 중…";
+"Wait for file operations to finish before quitting." = "파일 작업이 끝난 후 종료해 주세요.";
+"Invalid search filter: %@" = "잘못된 검색 조건입니다. %@";

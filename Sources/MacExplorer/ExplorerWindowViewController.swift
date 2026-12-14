@@ -277,6 +277,12 @@ final class ExplorerWindowViewController: NSViewController,
 
     var isCurrentTabSplit: Bool { rightTab != nil }
 
+    var comparisonFolders: (left: URL, right: URL)? {
+        guard let left = leftTab?.browser.currentLocation.folderURL,
+              let right = rightTab?.browser.currentLocation.folderURL else { return nil }
+        return (left, right)
+    }
+
     func otherBrowser(than browser: MainViewController) -> MainViewController? {
         guard isCurrentTabSplit else { return nil }
         return visibleTabs.first { $0.browser !== browser }?.browser

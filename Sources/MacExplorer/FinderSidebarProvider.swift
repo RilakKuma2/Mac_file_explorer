@@ -1,5 +1,4 @@
 import AppKit
-import CoreServices
 
 struct FinderSidebarEntry: Hashable {
     let title: String
@@ -15,8 +14,17 @@ struct FinderSidebarEntry: Hashable {
 final class FinderSidebarProvider {
     private let manager = FileManager.default
 
+    private let favoriteURLs: () -> [URL]
+
+    init(favoriteURLs: @escaping () -> [URL] = LegacyFinderFavorites.read) {
+        self.favoriteURLs = favoriteURLs
+    }
+
     func favorites() -> [FinderSidebarEntry] {
-        var urls = sharedFileListURLs(identifier: kLSSharedFileListFavoriteItems.takeUnretainedValue())
+        func isAvailable(_ url: URL) -> Bool {
+            url.isFileURL && manager.fileExists(atPath: url.path)
+        }
+        var urls = deduplicated(favoriteURLs()).filter(isAvailable)
         let desktopURL = manager.urls(for: .desktopDirectory, in: .userDomainMask).first
 
         if urls.isEmpty {
@@ -30,14 +38,14 @@ final class FinderSidebarProvider {
             ]
             urls = [URL(fileURLWithPath: "/Applications"), manager.homeDirectoryForCurrentUser]
             urls.append(contentsOf: standardDirectories.compactMap { manager.urls(for: $0, in: .userDomainMask).first })
+            urls = urls.filter(isAvailable)
         }
-        if let desktopURL,
+        if let desktopURL, isAvailable(desktopURL),
            !urls.contains(where: { $0.standardizedFileURL == desktopURL.standardizedFileURL }) {
             urls.append(desktopURL)
         }
 
-        return deduplicated(urls).compactMap { url in
-            guard manager.fileExists(atPath: url.path) else { return nil }
+        return urls.map { url in
             let symbol: String
             switch url.standardizedFileURL.path {
             case manager.homeDirectoryForCurrentUser.standardizedFileURL.path: symbol = "house"
@@ -109,19 +117,6 @@ final class FinderSidebarProvider {
             entries.append(FinderSidebarEntry(title: L10n.text("Network"), url: network, symbolName: "network"))
         }
         return deduplicatedEntries(entries)
-    }
-
-    private func sharedFileListURLs(identifier: CFString) -> [URL] {
-        guard let unmanagedList = LSSharedFileListCreate(nil, identifier, nil) else { return [] }
-        let list = unmanagedList.takeRetainedValue()
-        var seed: UInt32 = 0
-        guard let snapshot = LSSharedFileListCopySnapshot(list, &seed)?.takeRetainedValue() as? [LSSharedFileListItem] else {
-            return []
-        }
-        return snapshot.compactMap { item in
-            var error: Unmanaged<CFError>?
-            return LSSharedFileListItemCopyResolvedURL(item, 0, &error)?.takeRetainedValue() as URL?
-        }
     }
 
     private func cloudStorageProviders() -> [URL] {

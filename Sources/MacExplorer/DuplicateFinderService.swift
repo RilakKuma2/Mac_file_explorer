@@ -9,6 +9,7 @@ struct DuplicateFileGroup {
 struct DuplicateFinderReport {
     let groups: [DuplicateFileGroup]
     let scannedFileCount: Int
+    let incomplete: Bool
 
     var duplicateFileCount: Int { groups.reduce(0) { $0 + $1.urls.count } }
     var reclaimableBytes: Int64 { groups.reduce(0) { $0 + Int64(max(0, $1.urls.count - 1)) * $1.size } }
@@ -16,16 +17,17 @@ struct DuplicateFinderReport {
     var summary: String {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
-        return String(
-            format: L10n.text("Found %d duplicate groups containing %d files. Up to %@ can be reclaimed."),
+        let message = String(
+            format: L10n.text("Found %d duplicate groups containing %d files. Logical duplicate size: %@."),
             groups.count,
             duplicateFileCount,
             formatter.string(fromByteCount: reclaimableBytes)
         )
+        return incomplete ? L10n.text("Incomplete scan") + " · " + message : message
     }
 
     var text: String {
-        guard !groups.isEmpty else { return L10n.text("No duplicate files were found.") }
+        guard !groups.isEmpty else { return incomplete ? summary : L10n.text("No duplicate files were found.") }
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         var lines: [String] = [summary, ""]
@@ -42,22 +44,29 @@ enum DuplicateFinderService {
     static func find(in root: URL, showHidden: Bool, limit: Int = 100_000) -> DuplicateFinderReport {
         var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
         if !showHidden { options.insert(.skipsHiddenFiles) }
+        var incomplete = false
+        var identities = Set<FileEntryIdentity>()
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: keys,
             options: options,
-            errorHandler: { _, _ in true }
-        ) else { return DuplicateFinderReport(groups: [], scannedFileCount: 0) }
+            errorHandler: { _, _ in incomplete = true; return !Task.isCancelled }
+        ) else { return DuplicateFinderReport(groups: [], scannedFileCount: 0, incomplete: true) }
 
         var filesBySize: [Int64: [URL]] = [:]
         var scanned = 0
         for case let url as URL in enumerator {
-            if Task.isCancelled || scanned >= limit { break }
-            guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                  values.isRegularFile == true else { continue }
+            if Task.isCancelled || scanned >= limit { incomplete = true; break }
+            guard let values = try? url.resourceValues(forKeys: Set(keys)) else { incomplete = true; continue }
+            guard values.isRegularFile == true else { continue }
             scanned += 1
-            filesBySize[Int64(values.fileSize ?? 0), default: []].append(url)
+            guard let identity = FileEntryIdentity(at: url), let size = values.fileSize else {
+                incomplete = true
+                continue
+            }
+            guard identities.insert(identity).inserted else { continue }
+            filesBySize[Int64(size), default: []].append(url)
         }
 
         var duplicateGroups: [DuplicateFileGroup] = []
@@ -65,8 +74,11 @@ enum DuplicateFinderService {
             if Task.isCancelled { break }
             var byDigest: [String: [URL]] = [:]
             for url in candidates {
-                guard !Task.isCancelled,
-                      let result = try? ChecksumService.sha256(for: [url]).first else { continue }
+                if Task.isCancelled { break }
+                guard let result = try? ChecksumService.sha256(for: [url]).first else {
+                    incomplete = true
+                    continue
+                }
                 byDigest[result.digest, default: []].append(url)
             }
             for (digest, urls) in byDigest where urls.count > 1 {
@@ -78,6 +90,6 @@ enum DuplicateFinderService {
             let rhsWaste = Int64(max(0, $1.urls.count - 1)) * $1.size
             return lhsWaste == rhsWaste ? $0.urls[0].path < $1.urls[0].path : lhsWaste > rhsWaste
         }
-        return DuplicateFinderReport(groups: duplicateGroups, scannedFileCount: scanned)
+        return DuplicateFinderReport(groups: duplicateGroups, scannedFileCount: scanned, incomplete: incomplete || Task.isCancelled)
     }
 }

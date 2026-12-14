@@ -1,53 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
 
-struct ZoomScrollStepResolver {
-    private var accumulator: CGFloat = 0
-    private var lastStepTimestamp = -Double.infinity
-    private var lastDirection = 0
-
-    mutating func consume(
-        delta: CGFloat,
-        precise: Bool,
-        timestamp: TimeInterval
-    ) -> Int? {
-        guard delta.isFinite, delta != 0 else { return nil }
-        let incomingDirection = delta > 0 ? 1 : -1
-        if !precise {
-            // A traditional wheel event is a notch, regardless of the numeric
-            // scale chosen by a mouse utility. LinearMouse can emit small
-            // asymmetric values, so magnitude must not make only one direction
-            // work. Cap bursty synthetic streams without delaying a reversal.
-            accumulator = 0
-            guard incomingDirection != lastDirection
-                    || timestamp - lastStepTimestamp >= 0.05 else { return nil }
-            lastStepTimestamp = timestamp
-            lastDirection = incomingDirection
-            return incomingDirection
-        }
-        if accumulator != 0,
-           (accumulator > 0 ? 1 : -1) != incomingDirection {
-            // A small tail from the previous direction must not cancel the
-            // first notch after the user reverses the wheel.
-            accumulator = 0
-        }
-        accumulator += delta
-        let threshold: CGFloat = 0.08
-        guard abs(accumulator) >= threshold else { return nil }
-
-        if incomingDirection == lastDirection,
-           timestamp - lastStepTimestamp < 0.09 {
-            accumulator = incomingDirection > 0 ? threshold : -threshold
-            return nil
-        }
-
-        accumulator = 0
-        lastStepTimestamp = timestamp
-        lastDirection = incomingDirection
-        return incomingDirection
-    }
-}
-
 protocol FileListViewControllerDelegate: AnyObject {
     func fileList(_ fileList: FileListViewController, didActivate item: FileItem)
     func fileListSelectionDidChange(_ fileList: FileListViewController)
@@ -84,701 +37,6 @@ enum FileListContentState: Equatable {
     case loading(String)
     case empty(title: String, detail: String?)
     case failed(title: String, detail: String?)
-}
-
-private final class FileListStateOverlayView: NSView {
-    var drawsBackground = true { didSet { needsDisplay = true } }
-
-    override func draw(_ dirtyRect: NSRect) {
-        if drawsBackground {
-            NSColor.controlBackgroundColor.setFill()
-            dirtyRect.fill()
-        }
-        super.draw(dirtyRect)
-    }
-
-    // Keep empty/loading/error surfaces behaving like Explorer's folder
-    // background: contextual menus and blank-area clicks still reach the view.
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-enum FolderSizeCalculator {
-    static func logicalSize(
-        of folderURL: URL,
-        isCancelled: @escaping () -> Bool = { false }
-    ) -> Int64? {
-        let keys: Set<URLResourceKey> = [
-            .isDirectoryKey,
-            .isSymbolicLinkKey,
-            .fileSizeKey,
-            .totalFileSizeKey
-        ]
-        guard let enumerator = FileManager.default.enumerator(
-            at: folderURL,
-            includingPropertiesForKeys: Array(keys),
-            options: [],
-            errorHandler: { _, _ in !isCancelled() }
-        ) else { return nil }
-
-        var total: Int64 = 0
-        for case let childURL as URL in enumerator {
-            if isCancelled() { return nil }
-            guard let values = try? childURL.resourceValues(forKeys: keys) else { continue }
-            if values.isSymbolicLink == true {
-                if values.isDirectory == true { enumerator.skipDescendants() }
-                continue
-            }
-            if values.isDirectory == true { continue }
-
-            let size = Int64(values.totalFileSize ?? values.fileSize ?? 0)
-            let (sum, overflow) = total.addingReportingOverflow(size)
-            total = overflow ? Int64.max : sum
-        }
-        return total
-    }
-}
-
-private final class FolderSizeOperation: Operation, @unchecked Sendable {
-    private let folderURL: URL
-    private let completion: (Int64?) -> Void
-
-    init(folderURL: URL, completion: @escaping (Int64?) -> Void) {
-        self.folderURL = folderURL
-        self.completion = completion
-        super.init()
-    }
-
-    override func main() {
-        guard !isCancelled else { return }
-        let size = FolderSizeCalculator.logicalSize(of: folderURL) { [weak self] in
-            self?.isCancelled ?? true
-        }
-        guard !isCancelled else { return }
-        completion(size)
-    }
-}
-
-final class ZoomScrollView: NSScrollView {
-    var onCommandScroll: ((CGFloat, Bool) -> Void)?
-    var onMagnify: ((CGFloat) -> Void)?
-
-    override func scrollWheel(with event: NSEvent) {
-        if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
-            onCommandScroll?(event.scrollingDeltaY, event.hasPreciseScrollingDeltas)
-            return
-        }
-        super.scrollWheel(with: event)
-    }
-
-    override func magnify(with event: NSEvent) {
-        onMagnify?(event.magnification)
-    }
-}
-
-final class FileCollectionView: NSCollectionView {
-    weak var keyDelegate: FileTableViewKeyDelegate?
-    var onCommandScroll: ((CGFloat, Bool) -> Void)?
-    var onMagnify: ((CGFloat) -> Void)?
-    var onDoubleClick: ((IndexPath) -> Void)?
-    var onMarqueeSelectionChanged: (() -> Void)?
-    var onBlankClick: (() -> Void)?
-    var onKeyDown: ((NSEvent) -> Bool)?
-    var onShiftClick: ((IndexPath, Bool) -> Bool)?
-    var onSelectionAnchorChanged: ((IndexPath) -> Void)?
-
-    private var marqueeRect: NSRect? {
-        didSet {
-            if let oldValue { setNeedsDisplay(oldValue.insetBy(dx: -2, dy: -2)) }
-            if let marqueeRect { setNeedsDisplay(marqueeRect.insetBy(dx: -2, dy: -2)) }
-        }
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func scrollWheel(with event: NSEvent) {
-        if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
-            onCommandScroll?(event.scrollingDeltaY, event.hasPreciseScrollingDeltas)
-            return
-        }
-        super.scrollWheel(with: event)
-    }
-
-    override func magnify(with event: NSEvent) {
-        onMagnify?(event.magnification)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let clickedPath = indexPathForItem(at: point)
-        if let clickedPath {
-            if event.modifierFlags.contains(.shift),
-               onShiftClick?(clickedPath, event.modifierFlags.contains(.command)) == true {
-                return
-            }
-            collapseMultipleSelectionForPlainClick(at: clickedPath, modifiers: event.modifierFlags)
-            super.mouseDown(with: event)
-            if !event.modifierFlags.contains(.shift) {
-                onSelectionAnchorChanged?(clickedPath)
-            }
-            if event.clickCount == 2 { onDoubleClick?(clickedPath) }
-            return
-        }
-
-        performLiveMarqueeSelection(startingAt: point, event: event)
-    }
-
-    func collapseMultipleSelectionForPlainClick(at indexPath: IndexPath, modifiers: NSEvent.ModifierFlags) {
-        let selectionModifiers: NSEvent.ModifierFlags = [.command, .shift, .control]
-        guard selectionIndexPaths.count > 1,
-              selectionIndexPaths.contains(indexPath),
-              modifiers.intersection(selectionModifiers).isEmpty else { return }
-        // Avoid NSCollectionView's mouse-up delay after marquee selection.
-        selectionIndexPaths = [indexPath]
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard let marqueeRect, marqueeRect.intersects(dirtyRect) else { return }
-        NSGraphicsContext.saveGraphicsState()
-        NSColor.controlAccentColor.withAlphaComponent(0.14).setFill()
-        marqueeRect.fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.72).setStroke()
-        let border = NSBezierPath(rect: marqueeRect.insetBy(dx: 0.5, dy: 0.5))
-        border.lineWidth = 1
-        border.stroke()
-        NSGraphicsContext.restoreGraphicsState()
-    }
-
-    private func performLiveMarqueeSelection(startingAt startPoint: NSPoint, event: NSEvent) {
-        window?.makeFirstResponder(self)
-        let extendsSelection = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.shift)
-        let originalSelection = extendsSelection ? selectionIndexPaths : []
-        if !extendsSelection { selectionIndexPaths = [] }
-
-        var selectionChanged = !extendsSelection
-        var dragged = false
-        while let window, let nextEvent = MouseTracking.nextEvent(in: window) {
-            if nextEvent.type == .leftMouseUp { break }
-
-            autoscroll(with: nextEvent)
-            let currentPoint = convert(nextEvent.locationInWindow, from: nil)
-            if hypot(currentPoint.x - startPoint.x, currentPoint.y - startPoint.y) >= 3 {
-                dragged = true
-            }
-            let rect = NSRect(
-                x: min(startPoint.x, currentPoint.x),
-                y: min(startPoint.y, currentPoint.y),
-                width: abs(currentPoint.x - startPoint.x),
-                height: abs(currentPoint.y - startPoint.y)
-            )
-            marqueeRect = rect
-
-            let hits = Set(
-                (collectionViewLayout?.layoutAttributesForElements(in: rect) ?? [])
-                    .filter { $0.representedElementCategory == .item }
-                    .compactMap(\.indexPath)
-            )
-            let updated = originalSelection.union(hits)
-            if updated != selectionIndexPaths {
-                selectionIndexPaths = updated
-                selectionChanged = true
-            }
-            window.displayIfNeeded()
-        }
-
-        marqueeRect = nil
-        if selectionChanged { onMarqueeSelectionChanged?() }
-        if !dragged, !extendsSelection, event.clickCount == 1 {
-            onBlankClick?()
-        }
-    }
-
-    override func keyDown(with event: NSEvent) {
-        if onKeyDown?(event) == true { return }
-        super.keyDown(with: event)
-        if [123, 124, 125, 126].contains(event.keyCode),
-           !event.modifierFlags.contains(.shift),
-           let selected = selectionIndexPaths.sorted(by: {
-               $0.section == $1.section ? $0.item < $1.item : $0.section < $1.section
-           }).first {
-            onSelectionAnchorChanged?(selected)
-        }
-    }
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let point = convert(event.locationInWindow, from: nil)
-        if let path = indexPathForItem(at: point), !selectionIndexPaths.contains(path) {
-            selectionIndexPaths = [path]
-            onSelectionAnchorChanged?(path)
-        } else if indexPathForItem(at: point) == nil {
-            selectionIndexPaths = []
-        }
-        return super.menu(for: event)
-    }
-}
-
-private final class FileGroupDisclosureControl: NSControl {
-    let disclosureImageView = NSImageView()
-    let titleLabel = NSTextField(labelWithString: "")
-    private var isExpanded = true
-    private var onToggle: (() -> Void)?
-
-    override var acceptsFirstResponder: Bool { true }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-
-        disclosureImageView.translatesAutoresizingMaskIntoConstraints = false
-        disclosureImageView.contentTintColor = .secondaryLabelColor
-        disclosureImageView.imageScaling = .scaleProportionallyDown
-        addSubview(disclosureImageView)
-
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = .labelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
-        addSubview(titleLabel)
-
-        NSLayoutConstraint.activate([
-            disclosureImageView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            disclosureImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            disclosureImageView.widthAnchor.constraint(equalToConstant: 13),
-            disclosureImageView.heightAnchor.constraint(equalToConstant: 13),
-            titleLabel.leadingAnchor.constraint(equalTo: disclosureImageView.trailingAnchor, constant: 5),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
-
-        setAccessibilityElement(true)
-        setAccessibilityRole(.disclosureTriangle)
-        setAccessibilityHelp(L10n.text("Date groups"))
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func configure(title: String, collapsed: Bool, onToggle: @escaping () -> Void) {
-        titleLabel.stringValue = title
-        isExpanded = !collapsed
-        self.onToggle = onToggle
-        disclosureImageView.image = NSImage(
-            systemSymbolName: collapsed ? "chevron.right" : "chevron.down",
-            accessibilityDescription: title
-        )
-        setAccessibilityLabel(title)
-        setAccessibilityExpanded(isExpanded)
-        setAccessibilityValue(isExpanded as NSNumber)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        performToggle()
-    }
-
-    override func keyDown(with event: NSEvent) {
-        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
-            super.keyDown(with: event)
-            return
-        }
-
-        switch event.keyCode {
-        case 36, 49, 76: // Return, Space, keypad Enter
-            performToggle()
-        case 123 where isExpanded: // Left collapses
-            performToggle()
-        case 124 where !isExpanded: // Right expands
-            performToggle()
-        default:
-            super.keyDown(with: event)
-        }
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        performToggle()
-        return true
-    }
-
-    private func performToggle() {
-        onToggle?()
-    }
-}
-
-private final class FileGroupTableCellView: NSTableCellView {
-    let disclosureControl = FileGroupDisclosureControl()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        disclosureControl.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(disclosureControl)
-        textField = disclosureControl.titleLabel
-        imageView = disclosureControl.disclosureImageView
-        setAccessibilityElement(false)
-        NSLayoutConstraint.activate([
-            disclosureControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
-            disclosureControl.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -5),
-            disclosureControl.topAnchor.constraint(equalTo: topAnchor),
-            disclosureControl.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-}
-
-private final class FileGroupHeaderView: NSView {
-    static let identifier = NSUserInterfaceItemIdentifier("FileGroupHeaderView")
-    private let disclosureControl = FileGroupDisclosureControl()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        disclosureControl.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(disclosureControl)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.group)
-        NSLayoutConstraint.activate([
-            disclosureControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            disclosureControl.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
-            disclosureControl.topAnchor.constraint(equalTo: topAnchor),
-            disclosureControl.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func configure(title: String, collapsed: Bool, onToggle: @escaping () -> Void) {
-        setAccessibilityLabel(title)
-        setAccessibilityChildren([disclosureControl])
-        disclosureControl.configure(title: title, collapsed: collapsed, onToggle: onToggle)
-    }
-
-    func focusDisclosure() {
-        window?.makeFirstResponder(disclosureControl)
-    }
-}
-
-final class FileCollectionItem: NSCollectionViewItem {
-    static let identifier = NSUserInterfaceItemIdentifier("FileCollectionItem")
-
-    private let background = NSView()
-    private let iconSelectionView = NSView()
-    private let iconView = NSImageView()
-    private let nameLabel = NSTextField(wrappingLabelWithString: "")
-    private let tagDotsView = FinderTagDotsView()
-    private var iconWidthConstraint: NSLayoutConstraint?
-    private var iconHeightConstraint: NSLayoutConstraint?
-    private var representedURL: URL?
-    private var representedItem: FileItem?
-    private var requestedIconSize: CGFloat = 48
-    private var thumbnailRequested = false
-    private var thumbnailRequest: ThumbnailRequestToken?
-    private var usesDesktopAppearance = false
-
-    override var isSelected: Bool {
-        didSet { updateSelectionAppearance() }
-    }
-
-    override func loadView() {
-        let root = NSView()
-        background.translatesAutoresizingMaskIntoConstraints = false
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 7
-        root.addSubview(background)
-
-        iconSelectionView.translatesAutoresizingMaskIntoConstraints = false
-        iconSelectionView.wantsLayer = true
-        iconSelectionView.layer?.cornerRadius = 4
-        iconSelectionView.isHidden = true
-        background.addSubview(iconSelectionView)
-
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        background.addSubview(iconView)
-        imageView = iconView
-
-        tagDotsView.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(tagDotsView)
-
-        nameLabel.translatesAutoresizingMaskIntoConstraints = false
-        nameLabel.alignment = .center
-        nameLabel.font = .systemFont(ofSize: 12)
-        nameLabel.maximumNumberOfLines = 2
-        nameLabel.lineBreakMode = .byTruncatingMiddle
-        nameLabel.wantsLayer = true
-        nameLabel.layer?.cornerRadius = 3
-        nameLabel.setContentHuggingPriority(.required, for: .horizontal)
-        background.addSubview(nameLabel)
-        textField = nameLabel
-
-        iconWidthConstraint = iconView.widthAnchor.constraint(equalToConstant: 48)
-        iconHeightConstraint = iconView.heightAnchor.constraint(equalToConstant: 48)
-        NSLayoutConstraint.activate([
-            background.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 2),
-            background.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -2),
-            background.topAnchor.constraint(equalTo: root.topAnchor, constant: 2),
-            background.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -2),
-            iconView.centerXAnchor.constraint(equalTo: background.centerXAnchor),
-            iconView.topAnchor.constraint(equalTo: background.topAnchor, constant: 8),
-            iconWidthConstraint!,
-            iconHeightConstraint!,
-            iconSelectionView.leadingAnchor.constraint(equalTo: iconView.leadingAnchor, constant: -6),
-            iconSelectionView.trailingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
-            iconSelectionView.topAnchor.constraint(equalTo: iconView.topAnchor, constant: -5),
-            iconSelectionView.bottomAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 5),
-            tagDotsView.trailingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 3),
-            tagDotsView.bottomAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 3),
-            nameLabel.centerXAnchor.constraint(equalTo: background.centerXAnchor),
-            nameLabel.leadingAnchor.constraint(greaterThanOrEqualTo: background.leadingAnchor, constant: 4),
-            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: background.trailingAnchor, constant: -4),
-            nameLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 4),
-            nameLabel.bottomAnchor.constraint(lessThanOrEqualTo: background.bottomAnchor, constant: -4)
-        ])
-        view = root
-    }
-
-    func configure(
-        item: FileItem,
-        iconSize: CGFloat,
-        displayName: String? = nil,
-        desktopAppearance: Bool = false,
-        isCut: Bool = false
-    ) {
-        cancelThumbnailRequest()
-        representedURL = item.url
-        representedItem = item
-        usesDesktopAppearance = desktopAppearance
-        requestedIconSize = iconSize
-        thumbnailRequested = false
-        iconWidthConstraint?.constant = iconSize
-        iconHeightConstraint?.constant = iconSize
-        iconView.image = FileIconProvider.shared.icon(for: item)
-        tagDotsView.setColors(FinderTagPalette.colors(for: item))
-        nameLabel.stringValue = displayName ?? item.name
-        iconView.alphaValue = isCut ? 0.42 : 1
-        tagDotsView.alphaValue = isCut ? 0.42 : 1
-        nameLabel.alphaValue = isCut ? 0.52 : 1
-        applyLabelAppearance()
-        updateSelectionAppearance()
-        view.toolTip = item.url.path
-    }
-
-    private func applyLabelAppearance() {
-        guard !nameLabel.isEditable else { return }
-        if usesDesktopAppearance {
-            nameLabel.textColor = .white
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.92)
-            shadow.shadowBlurRadius = 2
-            shadow.shadowOffset = NSSize(width: 0, height: -1)
-            nameLabel.shadow = shadow
-        } else {
-            nameLabel.textColor = .labelColor
-            nameLabel.shadow = nil
-        }
-    }
-
-    private func updateSelectionAppearance() {
-        guard isViewLoaded else { return }
-        if usesDesktopAppearance {
-            background.layer?.backgroundColor = NSColor.clear.cgColor
-            iconSelectionView.isHidden = !isSelected
-            iconSelectionView.layer?.backgroundColor = isSelected
-                ? NSColor.black.withAlphaComponent(0.22).cgColor
-                : NSColor.clear.cgColor
-            iconSelectionView.layer?.borderWidth = isSelected ? 1 : 0
-            iconSelectionView.layer?.borderColor = NSColor.white.withAlphaComponent(0.58).cgColor
-            nameLabel.drawsBackground = isSelected && !nameLabel.isEditable
-            nameLabel.backgroundColor = isSelected ? .selectedContentBackgroundColor : .clear
-            nameLabel.textColor = .white
-            if isSelected { nameLabel.shadow = nil }
-            else { applyLabelAppearance() }
-        } else {
-            iconSelectionView.isHidden = true
-            nameLabel.drawsBackground = false
-            background.layer?.backgroundColor = isSelected
-                ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.22).cgColor
-                : NSColor.clear.cgColor
-        }
-    }
-
-    func loadThumbnailIfNeeded() {
-        guard let item = representedItem, !thumbnailRequested else { return }
-        thumbnailRequested = true
-        let size = requestedIconSize
-        thumbnailRequest = FileIconProvider.shared.requestThumbnail(for: item, size: CGSize(width: size, height: size)) { [weak self] image in
-            guard let self,
-                  self.representedURL == item.url,
-                  self.requestedIconSize == size,
-                  let image else { return }
-            self.iconView.image = image
-        }
-    }
-
-    func cancelThumbnailRequest() {
-        thumbnailRequest?.cancel()
-        thumbnailRequest = nil
-        thumbnailRequested = false
-    }
-
-    func updateTagMetadata(_ item: FileItem) {
-        guard representedURL == item.url else { return }
-        representedItem = item
-        tagDotsView.setColors(FinderTagPalette.colors(for: item))
-    }
-
-    func beginRenaming(delegate: NSTextFieldDelegate, text: String) -> NSTextField {
-        nameLabel.delegate = delegate
-        nameLabel.stringValue = text
-        nameLabel.isEditable = true
-        nameLabel.isSelectable = true
-        nameLabel.isBezeled = true
-        nameLabel.bezelStyle = .squareBezel
-        nameLabel.drawsBackground = true
-        nameLabel.backgroundColor = .textBackgroundColor
-        nameLabel.textColor = .textColor
-        nameLabel.usesSingleLineMode = true
-        nameLabel.maximumNumberOfLines = 1
-        nameLabel.focusRingType = .exterior
-        nameLabel.wantsLayer = true
-        nameLabel.layer?.cornerRadius = 0
-        nameLabel.layer?.borderWidth = 0
-        nameLabel.layer?.borderColor = NSColor.controlAccentColor.cgColor
-        nameLabel.layer?.shadowColor = NSColor.black.cgColor
-        nameLabel.layer?.shadowOpacity = 0
-        nameLabel.layer?.shadowRadius = 2
-        nameLabel.layer?.shadowOffset = NSSize(width: 0, height: -1)
-        return nameLabel
-    }
-
-    func finishRenaming(displayName: String) {
-        nameLabel.delegate = nil
-        nameLabel.stringValue = displayName
-        nameLabel.isEditable = false
-        nameLabel.isSelectable = false
-        nameLabel.isBezeled = false
-        nameLabel.drawsBackground = false
-        nameLabel.backgroundColor = .clear
-        applyLabelAppearance()
-        nameLabel.usesSingleLineMode = false
-        nameLabel.maximumNumberOfLines = 2
-        nameLabel.focusRingType = .default
-        nameLabel.layer?.borderWidth = 0
-        nameLabel.layer?.shadowOpacity = 0
-        updateSelectionAppearance()
-    }
-
-    func nameLabelContains(windowPoint: NSPoint) -> Bool {
-        guard nameLabel.window != nil else { return false }
-        return nameLabel.bounds.contains(nameLabel.convert(windowPoint, from: nil))
-    }
-
-    override func prepareForReuse() {
-        super.prepareForReuse()
-        cancelThumbnailRequest()
-        nameLabel.delegate = nil
-        nameLabel.isEditable = false
-        nameLabel.isSelectable = false
-        nameLabel.isBezeled = false
-        nameLabel.drawsBackground = false
-        nameLabel.backgroundColor = .clear
-        nameLabel.textColor = .labelColor
-        nameLabel.shadow = nil
-        nameLabel.usesSingleLineMode = false
-        nameLabel.maximumNumberOfLines = 2
-        nameLabel.focusRingType = .default
-        nameLabel.layer?.borderWidth = 0
-        nameLabel.layer?.shadowOpacity = 0
-        representedURL = nil
-        representedItem = nil
-        usesDesktopAppearance = false
-        iconSelectionView.isHidden = true
-        thumbnailRequested = false
-        iconView.image = nil
-        tagDotsView.setColors([])
-    }
-}
-
-private final class FileNameTableCell: NSTableCellView {
-    var representedURL: URL?
-    let tagDotsView = FinderTagDotsView()
-    private var thumbnailRequest: ThumbnailRequestToken?
-
-    func loadThumbnail(for item: FileItem) {
-        cancelThumbnailRequest()
-        thumbnailRequest = FileIconProvider.shared.requestThumbnail(
-            for: item,
-            size: CGSize(width: 40, height: 40)
-        ) { [weak self] image in
-            guard let self, self.representedURL == item.url, let image else { return }
-            self.imageView?.image = image
-        }
-    }
-
-    func cancelThumbnailRequest() {
-        thumbnailRequest?.cancel()
-        thumbnailRequest = nil
-    }
-
-    func beginRenaming(delegate: NSTextFieldDelegate, text: String) -> NSTextField? {
-        guard let textField else { return nil }
-        textField.delegate = delegate
-        textField.stringValue = text
-        textField.isEditable = true
-        textField.isSelectable = true
-        textField.isBezeled = true
-        textField.bezelStyle = .squareBezel
-        textField.drawsBackground = true
-        textField.backgroundColor = .textBackgroundColor
-        textField.textColor = .textColor
-        textField.usesSingleLineMode = true
-        textField.focusRingType = .exterior
-        textField.wantsLayer = true
-        textField.layer?.cornerRadius = 0
-        textField.layer?.borderWidth = 0
-        textField.layer?.borderColor = NSColor.controlAccentColor.cgColor
-        textField.layer?.shadowColor = NSColor.black.cgColor
-        textField.layer?.shadowOpacity = 0
-        textField.layer?.shadowRadius = 2
-        textField.layer?.shadowOffset = NSSize(width: 0, height: -1)
-        return textField
-    }
-
-    func finishRenaming(displayName: String) {
-        textField?.delegate = nil
-        textField?.stringValue = displayName
-        textField?.isEditable = false
-        textField?.isSelectable = false
-        textField?.isBezeled = false
-        textField?.drawsBackground = false
-        textField?.backgroundColor = .clear
-        textField?.textColor = .labelColor
-        textField?.usesSingleLineMode = false
-        textField?.focusRingType = .default
-        textField?.layer?.borderWidth = 0
-        textField?.layer?.shadowOpacity = 0
-    }
-
-    override func prepareForReuse() {
-        super.prepareForReuse()
-        cancelThumbnailRequest()
-        textField?.delegate = nil
-        textField?.isEditable = false
-        textField?.isSelectable = false
-        textField?.isBezeled = false
-        textField?.drawsBackground = false
-        textField?.backgroundColor = .clear
-        textField?.textColor = .labelColor
-        textField?.usesSingleLineMode = false
-        textField?.focusRingType = .default
-        textField?.layer?.borderWidth = 0
-        textField?.layer?.shadowOpacity = 0
-        representedURL = nil
-        imageView?.image = nil
-        tagDotsView.setColors([])
-    }
 }
 
 private enum DateGroupBucket: Int, CaseIterable {
@@ -839,7 +97,7 @@ private enum FileTableRow {
 
 private struct FolderSizeCacheEntry {
     let modifiedAt: Date?
-    let size: Int64?
+    let size: FolderSizeMeasurement?
     let calculatedAt: Date
 }
 
@@ -903,6 +161,7 @@ final class FileListViewController: NSViewController,
     private var filterText = ""
     private var kindFilter = FileFilterKind.all
     private var sort = FileSortDescriptor()
+    private var filterTask: Task<Void, Never>?
     private var suppressSortDescriptorChanges = false
     private(set) var viewMode = FileViewMode.details
     private var compactSpacing = false
@@ -927,10 +186,8 @@ final class FileListViewController: NSViewController,
     private var visibleItemIndexByPath: [String: Int] = [:]
     private var tableRowByPath: [String: Int] = [:]
     private var collectionIndexPathByPath: [String: IndexPath] = [:]
-    private var tableOrderedItems: [FileItem] = []
-    private var tableOrderIndexByPath: [String: Int] = [:]
-    private var displayOrderedItems: [FileItem] = []
-    private var displayOrderIndexByPath: [String: Int] = [:]
+    private var orderedDisplayItems: [FileItem] = []
+    private var orderIndexByPath: [String: Int] = [:]
     private var selectionAnchorURL: URL?
     private var selectionExtentURL: URL?
     private var typeSelectionBuffer = ""
@@ -1321,6 +578,7 @@ final class FileListViewController: NSViewController,
     }
 
     deinit {
+        filterTask?.cancel()
         NotificationCenter.default.removeObserver(self)
         metadataPrefetchWorkItem?.cancel()
         cancelVisibleThumbnailRequests()
@@ -1391,18 +649,25 @@ final class FileListViewController: NSViewController,
         setContentState(.failed(title: title, detail: detail))
     }
 
+    func preferredSort(for directory: URL) -> FileSortDescriptor {
+        if dateGroupingDirectoryPath == directory.standardizedFileURL.path { return sort }
+        let profile = ExplorerPreferences.folderViewProfile(for: directory)?.profile ?? sessionDefaultViewProfile
+        return FileSortDescriptor(key: profile.sortKey, ascending: profile.sortAscending)
+    }
+
     func display(
         items: [FileItem],
         in directory: URL,
         preservingSelection urls: Set<URL> = [],
         emptyTitle: String? = nil,
-        emptyDetail: String? = nil
+        emptyDetail: String? = nil,
+        presorted: FileSortDescriptor? = nil
     ) {
         if renamingItem != nil {
             if directoryURL.standardizedFileURL == directory.standardizedFileURL {
                 pendingRenameRefresh = { [weak self] in
                     self?.display(items: items, in: directory, preservingSelection: urls,
-                                  emptyTitle: emptyTitle, emptyDetail: emptyDetail)
+                                  emptyTitle: emptyTitle, emptyDetail: emptyDetail, presorted: presorted)
                 }
                 return
             }
@@ -1437,7 +702,7 @@ final class FileListViewController: NSViewController,
         }
         allItems = items
         automaticDateGroupingEnabled = FileDateGroupingPolicy.shouldEnable(for: items)
-        applyFilter(preservingSelection: urls)
+        applyFilter(preservingSelection: urls, presorted: presorted)
         if changedDirectory {
             if view.bounds.width > 0 { view.layoutSubtreeIfNeeded() }
             for scroll in [tableScrollView, collectionScrollView] {
@@ -1642,26 +907,26 @@ final class FileListViewController: NSViewController,
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard filterText != normalized else { return }
         filterText = normalized
-        applyFilter(preservingSelection: Set(selectedItems.map(\.url)))
+        applyFilter(preservingSelection: Set(selectedItems.map(\.url)), interactive: true)
     }
 
     func setKindFilter(_ filter: FileFilterKind) {
         kindFilter = filter
-        applyFilter(preservingSelection: Set(selectedItems.map(\.url)))
+        applyFilter(preservingSelection: Set(selectedItems.map(\.url)), interactive: true)
     }
 
     func setSort(key: FileSortKey) {
         sort.key = key
         synchronizeTableSortDescriptor()
         recordSessionDefaultViewIfUnprofiled()
-        applyFilter(preservingSelection: Set(selectedItems.map(\.url)))
+        applyFilter(preservingSelection: Set(selectedItems.map(\.url)), interactive: true)
     }
 
     func setSort(ascending: Bool) {
         sort.ascending = ascending
         synchronizeTableSortDescriptor()
         recordSessionDefaultViewIfUnprofiled()
-        applyFilter(preservingSelection: Set(selectedItems.map(\.url)))
+        applyFilter(preservingSelection: Set(selectedItems.map(\.url)), interactive: true)
     }
 
     func setViewMode(_ mode: FileViewMode) {
@@ -1887,7 +1152,7 @@ final class FileListViewController: NSViewController,
         }
 
         guard !visiblePaths.isEmpty else { return Array(orderedItems.prefix(min(32, limit))) }
-        let orderIndexes = viewMode == .details ? tableOrderIndexByPath : displayOrderIndexByPath
+        let orderIndexes = orderIndexByPath
         let visibleIndexes = visiblePaths.compactMap { orderIndexes[$0] }.sorted()
         guard let firstVisible = visibleIndexes.first, let lastVisible = visibleIndexes.last else {
             return Array(orderedItems.prefix(min(32, limit)))
@@ -2001,7 +1266,7 @@ final class FileListViewController: NSViewController,
         requestFolderSizeIfNeeded(for: item)
         let path = item.url.standardizedFileURL.path
         if let cached = folderSizeCache[path], isValid(cached, for: item) {
-            return cached.size.map(byteFormatter.string(fromByteCount:)) ?? "—"
+            return cached.size?.display(using: byteFormatter) ?? "—"
         }
         return folderSizeOperations[path] == nil ? "—" : L10n.text("Calculating") + "…"
     }
@@ -2040,7 +1305,8 @@ final class FileListViewController: NSViewController,
     }
 
     func cachedFolderSize(for url: URL) -> Int64? {
-        folderSizeCache[url.standardizedFileURL.path]?.size
+        guard let value = folderSizeCache[url.standardizedFileURL.path]?.size, !value.incomplete else { return nil }
+        return value.bytes
     }
 
     private func handleMagnify(_ amount: CGFloat) {
@@ -2225,7 +1491,7 @@ final class FileListViewController: NSViewController,
     }
 
     private var flattenedItems: [FileItem] {
-        viewMode == .details ? tableOrderedItems : displayOrderedItems
+        orderedDisplayItems
     }
 
     private func setSelectionAnchor(_ item: FileItem) {
@@ -2628,14 +1894,12 @@ final class FileListViewController: NSViewController,
             orderedTableItems.append(item)
         }
         tableRowByPath = tableRowsByPath
-        tableOrderedItems = orderedTableItems
-        tableOrderIndexByPath = Dictionary(orderedTableItems.indices.map {
+        orderedDisplayItems = orderedTableItems
+        orderIndexByPath = Dictionary(orderedTableItems.indices.map {
             (orderedTableItems[$0].pathKey, $0)
         }, uniquingKeysWith: { first, _ in first })
         var collectionIndexes: [String: IndexPath] = [:]
         collectionIndexes.reserveCapacity(visibleItems.count)
-        var orderedItems: [FileItem] = []
-        orderedItems.reserveCapacity(visibleItems.count)
         for section in displayGroups.indices {
             if let bucket = displayGroups[section].bucket,
                collapsedDateGroups.contains(bucket) {
@@ -2644,14 +1908,9 @@ final class FileListViewController: NSViewController,
             for itemIndex in displayGroups[section].items.indices {
                 let item = displayGroups[section].items[itemIndex]
                 collectionIndexes[item.pathKey] = IndexPath(item: itemIndex, section: section)
-                orderedItems.append(item)
             }
         }
         collectionIndexPathByPath = collectionIndexes
-        displayOrderedItems = orderedItems
-        displayOrderIndexByPath = Dictionary(orderedItems.indices.map {
-            (orderedItems[$0].pathKey, $0)
-        }, uniquingKeysWith: { first, _ in first })
     }
 
     private func toggleDateGroup(_ bucket: DateGroupBucket) {
@@ -2690,7 +1949,7 @@ final class FileListViewController: NSViewController,
                 row: row,
                 makeIfNecessary: true
             ) as? FileGroupTableCellView else { return }
-            tableView.window?.makeFirstResponder(cell.disclosureControl)
+            cell.focusDisclosure()
         case .icons:
             collectionView.layoutSubtreeIfNeeded()
             let indexPath = IndexPath(item: 0, section: section)
@@ -2801,25 +2060,36 @@ final class FileListViewController: NSViewController,
         suppressSortDescriptorChanges = false
     }
 
-    private func applyFilter(preservingSelection urls: Set<URL>) {
-        let filtered = allItems.filter { item in
-            let matchesText = filterText.isEmpty
-                || item.name.localizedCaseInsensitiveContains(filterText)
-                || item.kind.localizedCaseInsensitiveContains(filterText)
-            let matchesKind: Bool
-            switch kindFilter {
-            case .all:
-                matchesKind = true
-            case .folders:
-                matchesKind = item.isDirectory
-            case .images:
-                matchesKind = ["png", "jpg", "jpeg", "gif", "heic", "tiff", "webp", "svg"].contains(item.url.pathExtension.lowercased())
-            case .documents:
-                matchesKind = ["txt", "rtf", "pdf", "doc", "docx", "pages", "md", "csv", "xls", "xlsx"].contains(item.url.pathExtension.lowercased())
-            }
-            return matchesText && matchesKind
+    private func applyFilter(preservingSelection urls: Set<URL>, presorted: FileSortDescriptor? = nil,
+                             interactive: Bool = false) {
+        filterTask?.cancel()
+        filterTask = nil
+        let request = FileListQuery(filterText: filterText, kindFilter: kindFilter, sort: sort)
+        guard interactive, allItems.count >= 1_000 else {
+            publish(request.evaluate(allItems, presorted: presorted), preservingSelection: urls)
+            return
         }
-        visibleItems = sort.sort(filtered)
+        let items = allItems
+        filterTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let filtered = request.evaluate(items)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                self.filterTask = nil
+                let selection = Set(self.selectedItems.map(\.url))
+                // Merge tag updates that arrived while the sort was in flight.
+                let current = filtered.map { item -> FileItem in
+                    guard let index = self.allItemIndexByPath[item.pathKey] else { return item }
+                    return self.allItems[index]
+                }
+                self.publish(current, preservingSelection: selection)
+            }
+        }
+    }
+
+    private func publish(_ items: [FileItem], preservingSelection urls: Set<URL>) {
+        visibleItems = items
         rebuildDisplayGroups()
         updateGroupLayout()
         reloadActiveViewData()
@@ -3096,7 +2366,7 @@ final class FileListViewController: NSViewController,
 
         let quickActions = NSMenu(title: L10n.text("Quick Actions"))
         quickActions.autoenablesItems = false
-        let imageItems = items.filter { $0.contentType?.conforms(to: .image) == true }
+        let imageItems = items.filter { $0.isImage }
         if imageItems.count == items.count {
             addItem(to: quickActions, title: L10n.text("Rotate Left"), symbol: "rotate.left", action: #selector(MainViewController.rotateImagesLeft(_:)), enabled: true)
             addItem(to: quickActions, title: L10n.text("Rotate Right"), symbol: "rotate.right", action: #selector(MainViewController.rotateImagesRight(_:)), enabled: true)
@@ -3228,7 +2498,7 @@ final class FileListViewController: NSViewController,
             let cell = (tableView.makeView(withIdentifier: groupIdentifier, owner: self) as? FileGroupTableCellView)
                 ?? makeGroupCell(identifier: groupIdentifier)
             if case let .group(bucket, _, _) = tableRows[row] {
-                cell.disclosureControl.configure(title: title, collapsed: collapsed) { [weak self] in
+                cell.configure(title: title, collapsed: collapsed) { [weak self] in
                     self?.activateDateGroup(bucket)
                 }
             }
@@ -3368,7 +2638,7 @@ final class FileListViewController: NSViewController,
         }
         sort.ascending = descriptor.ascending
         recordSessionDefaultViewIfUnprofiled()
-        applyFilter(preservingSelection: Set(selectedItems.map(\.url)))
+        applyFilter(preservingSelection: Set(selectedItems.map(\.url)), interactive: true)
     }
 
     func numberOfSections(in collectionView: NSCollectionView) -> Int { displayGroups.count }

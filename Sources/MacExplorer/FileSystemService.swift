@@ -58,6 +58,19 @@ final class FileSystemService {
         listingResourceKeys.union([.volumeIsLocalKey])
     }
 
+    func prepare(_ directory: URL, showHidden: Bool, sort: FileSortDescriptor,
+                 shouldContinue: () -> Bool) throws -> PreparedDirectory {
+        let items = try contents(of: directory, showHidden: showHidden, shouldContinue: shouldContinue)
+        guard shouldContinue() else { throw CancellationError() }
+        let sorted = sort.sort(items)
+        // Warm a first screen of icons and type labels before AppKit asks for them.
+        for item in sorted.prefix(48) where item.isOnLocalVolume {
+            guard shouldContinue() else { throw CancellationError() }
+            _ = item.contentType
+        }
+        return PreparedDirectory(items: sorted, sort: sort)
+    }
+
     func contents(of directory: URL, showHidden: Bool, shouldContinue: () -> Bool = { true }) throws -> [FileItem] {
         guard shouldContinue() else { throw CancellationError() }
         if directory.standardizedFileURL == primaryTrashDirectory.standardizedFileURL {
@@ -82,9 +95,12 @@ final class FileSystemService {
         // measurable regression on large, network, and File Provider folders;
         // one directory-level lookup is sufficient for a direct listing.
         let volumeIsLocal = (try? directory.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal
+        // Avoid synchronous network lookups when a remote row becomes visible.
+        let deferred = volumeIsLocal == true
+        let keys = deferred ? listingResourceKeys.subtracting([.localizedTypeDescriptionKey, .contentTypeKey]) : listingResourceKeys
         let urls = try manager.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: Array(listingResourceKeys),
+            includingPropertiesForKeys: Array(keys),
             options: options
         )
 
@@ -92,8 +108,9 @@ final class FileSystemService {
             guard shouldContinue() else { throw CancellationError() }
             return item(
                 for: url,
-                resourceKeys: listingResourceKeys,
-                volumeIsLocalOverride: volumeIsLocal
+                resourceKeys: keys,
+                volumeIsLocalOverride: volumeIsLocal,
+                deferTypeLookup: deferred
             )
         }
     }
@@ -106,6 +123,7 @@ final class FileSystemService {
         taggedItems.reserveCapacity(items.count)
         for item in items {
             guard shouldContinue() else { return nil }
+            _ = item.contentType
             if let values = try? item.url.resourceValues(forKeys: tagResourceKeys) {
                 taggedItems.append(item.replacingTagMetadata(
                     tagNames: values.tagNames ?? [],
@@ -165,26 +183,47 @@ final class FileSystemService {
         limit: Int = 5000,
         shouldContinue: @escaping () -> Bool = { true }
     ) -> [FileItem] {
+        searchReport(in: directory, query: query, showHidden: showHidden, limit: limit,
+                     shouldContinue: shouldContinue).items
+    }
+
+    struct SearchReport {
+        let items: [FileItem]
+        let incomplete: Bool
+        var invalidFilter: String? = nil
+    }
+
+    func searchReport(
+        in directory: URL,
+        query: String,
+        showHidden: Bool,
+        limit: Int = 5000,
+        shouldContinue: @escaping () -> Bool = { true }
+    ) -> SearchReport {
         let parsedQuery = FileSearchQuery(query)
-        guard !parsedQuery.isEmpty, shouldContinue() else { return [] }
+        if let invalid = parsedQuery.invalidFilter {
+            return SearchReport(items: [], incomplete: false, invalidFilter: invalid)
+        }
+        var incomplete = false
+        guard !parsedQuery.isEmpty, shouldContinue() else { return SearchReport(items: [], incomplete: false) }
         var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
         if !showHidden { options.insert(.skipsHiddenFiles) }
         guard let enumerator = manager.enumerator(
             at: directory,
             includingPropertiesForKeys: Array(searchResourceKeys),
             options: options,
-            errorHandler: { _, _ in shouldContinue() }
-        ) else { return [] }
+            errorHandler: { _, _ in incomplete = true; return shouldContinue() }
+        ) else { return SearchReport(items: [], incomplete: true) }
 
         // Match folder names below the search root only. Matching the absolute
         // path made a term that appears in the root's own location (a user or
         // volume name, say) return every file underneath it.
         var results: [FileItem] = []
         for case let url as URL in enumerator {
-            if results.count >= limit || !shouldContinue() { break }
+            if results.count >= limit || !shouldContinue() { incomplete = true; break }
             // Rule out by extension before paying for the item's metadata.
             guard parsedQuery.mayMatch(url) else { continue }
-            guard let item = item(for: url, resourceKeys: searchResourceKeys) else { continue }
+            guard let item = item(for: url, resourceKeys: searchResourceKeys) else { incomplete = true; continue }
             // The enumerator can report a differently spelled root (/private/var
             // for /var), so derive the relative part from its depth instead.
             let relativePath = url.pathComponents.suffix(max(1, enumerator.level)).joined(separator: "/")
@@ -192,7 +231,7 @@ final class FileSystemService {
                 results.append(item)
             }
         }
-        return results
+        return SearchReport(items: results, incomplete: incomplete)
     }
 
     @discardableResult
@@ -466,13 +505,15 @@ final class FileSystemService {
     private func item(
         for url: URL,
         resourceKeys: Set<URLResourceKey>,
-        volumeIsLocalOverride: Bool? = nil
+        volumeIsLocalOverride: Bool? = nil,
+        deferTypeLookup: Bool = false
     ) -> FileItem? {
         guard let values = try? url.resourceValues(forKeys: resourceKeys) else { return nil }
         return FileItem(
             url: url,
             resourceValues: values,
-            volumeIsLocalOverride: volumeIsLocalOverride
+            volumeIsLocalOverride: volumeIsLocalOverride,
+            deferTypeLookup: deferTypeLookup
         )
     }
 }
@@ -490,6 +531,7 @@ private struct FileSearchQuery {
         }
     }
 
+    let invalidFilter: String?
     let terms: [String]
     let extensions: Set<String>
     let kind: String?
@@ -502,6 +544,7 @@ private struct FileSearchQuery {
     }
 
     init(_ rawValue: String) {
+        var invalid: String?
         var terms: [String] = []
         var extensions: Set<String> = []
         var kind: String?
@@ -510,7 +553,7 @@ private struct FileSearchQuery {
         var modifiedAfter: Date?
 
         for token in rawValue.split(whereSeparator: { $0.isWhitespace }).map(String.init) {
-            let parts = token.split(separator: ":", maxSplits: 1).map(String.init)
+            let parts = token.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             guard parts.count == 2 else {
                 terms.append(token)
                 continue
@@ -519,21 +562,28 @@ private struct FileSearchQuery {
             let value = parts[1]
             switch key {
             case "ext", "extension":
-                extensions.formUnion(value.split(separator: ",").map {
+                let values = value.split(separator: ",", omittingEmptySubsequences: false).map {
                     $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-                })
+                }
+                if values.contains("") { invalid = token }
+                extensions.formUnion(values)
             case "kind", "type":
+                if value.isEmpty { invalid = token }
                 kind = value.lowercased()
             case "tag":
+                if value.isEmpty { invalid = token }
                 tag = value
             case "size":
                 size = Self.parseSize(value)
+                if size == nil { invalid = token }
             case "modified", "date":
                 modifiedAfter = Self.parseDate(value)
+                if modifiedAfter == nil { invalid = token }
             default:
                 terms.append(token)
             }
         }
+        self.invalidFilter = invalid
         self.terms = terms
         self.extensions = extensions
         self.kind = kind
@@ -566,7 +616,7 @@ private struct FileSearchQuery {
         switch kind {
         case "folder", "directory": return item.isDirectory
         case "file": return !item.isDirectory
-        case "image", "photo": return item.contentType?.conforms(to: .image) == true
+        case "image", "photo": return item.isImage
         case "video", "movie": return item.contentType?.conforms(to: .movie) == true
         case "audio", "music": return item.contentType?.conforms(to: .audio) == true
         case "archive", "compressed": return item.contentType?.conforms(to: .archive) == true
@@ -603,7 +653,8 @@ private struct FileSearchQuery {
         default:
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withFullDate]
-            return formatter.date(from: rawValue)
+            guard let date = formatter.date(from: rawValue), formatter.string(from: date) == rawValue else { return nil }
+            return date
         }
     }
 }
