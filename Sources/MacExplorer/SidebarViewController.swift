@@ -268,6 +268,14 @@ private final class SidebarCellView: NSTableCellView {
     }
 }
 
+private final class SidebarOutlineView: NSOutlineView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        MouseTracking.trackTablePress(event) { super.mouseDown(with: event) }
+    }
+}
+
 final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSMenuDelegate {
     private static let pinnedFolderPasteboardType = NSPasteboard.PasteboardType("app.macexplorer.pinned-folder")
     private static let sidebarIconCache: NSCache<NSString, NSImage> = {
@@ -284,7 +292,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         view.window?.makeFirstResponder(outlineView)
     }
 
-    private let outlineView = NSOutlineView()
+    private let outlineView = SidebarOutlineView()
     private let sidebarColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("sidebar"))
     private var roots: [SidebarNode] = []
     private var suppressSelectionCallback = false

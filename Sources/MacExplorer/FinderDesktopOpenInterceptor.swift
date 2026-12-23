@@ -165,10 +165,13 @@ final class FinderDesktopOpenInterceptor {
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            suppressNextMouseUp = false
             if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
 
+        // If the intercepted release was lost, never swallow the next click's up.
+        if type == .leftMouseDown { suppressNextMouseUp = false }
         if type == .leftMouseUp, suppressNextMouseUp {
             suppressNextMouseUp = false
             return nil

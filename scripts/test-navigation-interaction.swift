@@ -8,6 +8,7 @@ final class NavigationInteractionCheck: NSObject, NSApplicationDelegate {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("BreadcrumbClicks-\(UUID())")
     var parent: URL { root.appendingPathComponent("Parent", isDirectory: true) }
     var child: URL { parent.appendingPathComponent("Child", isDirectory: true) }
+    var favorite: URL { root.appendingPathComponent("Favorite", isDirectory: true) }
     var window: ExplorerWindow!
     var controller: ExplorerWindowViewController!
     var browser: MainViewController!
@@ -15,6 +16,7 @@ final class NavigationInteractionCheck: NSObject, NSApplicationDelegate {
     var timer: Timer?
     var phase = 0
     var passes = 0
+    var scrollStart: CGFloat = 0
     var started = Date()
     var menuCompletionDelivered = false
     var otherWindow: NSWindow!
@@ -23,6 +25,10 @@ final class NavigationInteractionCheck: NSObject, NSApplicationDelegate {
         do {
             try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
             try Data().write(to: parent.appendingPathComponent("Example.txt"))
+            try FileManager.default.createDirectory(at: favorite, withIntermediateDirectories: true)
+            for index in 0..<80 {
+                try Data().write(to: favorite.appendingPathComponent("Item-\(index).txt"))
+            }
         } catch { finish("Fixture error: \(error)") }
         controller = ExplorerWindowViewController(initialURL: child)
         window = ExplorerWindow(contentRect: NSRect(x: 100, y: 100, width: 1200, height: 700),
@@ -69,25 +75,68 @@ final class NavigationInteractionCheck: NSObject, NSApplicationDelegate {
             guard list.selectedItems.map(\.name) == ["Child"] else { finish("First click after navigation was lost") }
             phase = 2
             click(point, count: 2)
-        default:
+        case 2:
             guard list.directoryURL.standardizedFileURL == child.standardizedFileURL else { return }
             passes += 1
-            if passes == 5 {
-                timer?.invalidate()
-                checkMenuCompletion()
-                finish(menuCompletionDelivered ? nil : "Popup blocked main-queue directory completion")
-            }
-            phase = 0
+            guard passes == 5 else { phase = 0; return }
+            phase = 3
+            checkMenuCompletion()
+            guard menuCompletionDelivered else { finish("Popup blocked main-queue directory completion") }
+            checkInactiveSidebar()
+        case 3:
+            guard list.directoryURL.standardizedFileURL == favorite.standardizedFileURL else { return }
+            list.setDateGroupingMode(.disabled)
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard let table = descendants(list.view).compactMap({ $0 as? FileTableView }).first,
+                  table.numberOfRows == 80 else { finish("Favorite did not load") }
+            let rowPoint = { (row: Int) in table.convert(NSPoint(x: 90, y: table.rect(ofRow: row).midY), to: nil) }
+            click(rowPoint(0))
+            guard table.selectedRow == 0 else { finish("First click after favorite was lost") }
+            click(rowPoint(1), missingRelease: true)
+            click(rowPoint(2))
+            guard table.selectedRow == 2 else { finish("Table consumed the next click") }
+            let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                wheel1: -140, wheel2: 0, wheel3: 0)!
+            scrollStart = table.visibleRect.minY
+            phase = 4
+            table.scrollWheel(with: NSEvent(cgEvent: wheel)!)
+        case 4:
+            guard let table = descendants(list.view).compactMap({ $0 as? FileTableView }).first,
+                  table.visibleRect.minY > scrollStart else { return }
+            finish(nil)
+        default: finish("Unknown phase")
         }
     }
 
-    func click(_ point: NSPoint, count: Int = 1) {
+    func checkInactiveSidebar() {
+        guard let sidebar = browser.children.compactMap({ $0 as? SidebarViewController }).first,
+              let outline = (sidebar.view as? NSScrollView)?.documentView as? NSOutlineView
+        else { finish("Missing sidebar") }
+        sidebar.applySidebarSnapshot(SidebarContentSnapshot(showsRecents: false, showsTrash: false,
+            picturesURL: nil, trashURL: root, pinnedFolderURLs: [favorite], favorites: [],
+            iCloudLocations: [], locations: [], favoriteTags: []))
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard let row = (0..<outline.numberOfRows).first(where: {
+            (outline.item(atRow: $0) as? SidebarNode)?.location == .folder(favorite)
+        }) else { finish("Missing test pin") }
+        otherWindow.makeKeyAndOrderFront(nil)
+        click(outline.convert(NSPoint(x: 72, y: outline.rect(ofRow: row).midY), to: nil), missingRelease: true)
+        guard window.isKeyWindow, outline.selectedRow == row else { finish("Inactive sidebar click was lost") }
+    }
+
+    func click(_ point: NSPoint, count: Int = 1, missingRelease: Bool = false) {
         func event(_ type: NSEvent.EventType) -> NSEvent {
             NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 0, clickCount: count, pressure: type == .leftMouseDown ? 1 : 0)!
         }
-        NSApp.postEvent(event(.leftMouseUp), atStart: true)
+        // A normal run-loop timeout will never fire inside NSTableView drag tracking.
+        let timeout = Timer(timeInterval: 1, repeats: false) { _ in
+            self.finish("Mouse tracking did not end at phase \(self.phase), missing release: \(missingRelease)")
+        }
+        RunLoop.main.add(timeout, forMode: .eventTracking)
+        defer { timeout.invalidate() }
+        if !missingRelease { NSApp.postEvent(event(.leftMouseUp), atStart: true) }
         window.sendEvent(event(.leftMouseDown))
     }
 
@@ -130,7 +179,7 @@ final class NavigationInteractionCheck: NSObject, NSApplicationDelegate {
         otherWindow?.orderOut(nil)
         window?.contentViewController = nil
         try? FileManager.default.removeItem(at: root)
-        print(error.map { "FAIL: " + $0 } ?? "PASS: 5 parent breadcrumb / immediate file selection / folder open cycles, inactive-window focus, and popup completion")
+        print(error.map { "FAIL: " + $0 } ?? "PASS: 5 parent breadcrumb / immediate file selection / folder open cycles, inactive favorite, missing releases, list scrolling and popup completion")
         exit(error == nil ? 0 : 1)
     }
 }

@@ -113,7 +113,7 @@ final class FileTableView: NSTableView {
         guard let clicked = prepareItemMouseDown(event) else { return }
         // Let AppKit distinguish a click from a drag before reducing the selection.
         let started = InputDiagnostics.now
-        super.mouseDown(with: event)
+        MouseTracking.trackTablePress(event) { super.mouseDown(with: event) }
         InputDiagnostics.log("  table click row=\(clicked) of \(numberOfRows) selectedAfter=\(Array(selectedRowIndexes.prefix(4))) ms=\(InputDiagnostics.milliseconds(since: started))")
         if !event.modifierFlags.contains(.shift) {
             onSelectionAnchorChanged?(clicked)
