@@ -103,9 +103,33 @@ final class NavigationInteractionCheck: NSObject, NSApplicationDelegate {
         case 4:
             guard let table = descendants(list.view).compactMap({ $0 as? FileTableView }).first,
                   table.visibleRect.minY > scrollStart else { return }
+            timer?.invalidate()
+            checkDockReopen()
             finish(nil)
         default: finish("Unknown phase")
         }
+    }
+
+    func checkDockReopen() {
+        window.orderOut(nil)
+        let delegate = AppDelegate()
+        let original = delegate.createWindow(at: child).window!
+        defer { original.close() }
+        // A utility window can make AppKit report visible windows even when
+        // the sole browser is ordered out.
+        original.orderOut(nil)
+        otherWindow.makeKeyAndOrderFront(nil)
+        guard !delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true),
+              original.isVisible, original.isKeyWindow,
+              original.collectionBehavior.contains(.moveToActiveSpace),
+              !original.collectionBehavior.contains(.canJoinAllSpaces)
+        else { finish("Dock reopen did not bring the existing browser forward") }
+
+        let newer = delegate.createWindow(at: parent).window!
+        defer { newer.close() }
+        original.makeKeyAndOrderFront(nil)
+        _ = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true)
+        guard original.isKeyWindow else { finish("Dock reopen switched away from the front browser") }
     }
 
     func checkInactiveSidebar() {
@@ -179,7 +203,7 @@ final class NavigationInteractionCheck: NSObject, NSApplicationDelegate {
         otherWindow?.orderOut(nil)
         window?.contentViewController = nil
         try? FileManager.default.removeItem(at: root)
-        print(error.map { "FAIL: " + $0 } ?? "PASS: 5 parent breadcrumb / immediate file selection / folder open cycles, inactive favorite, missing releases, list scrolling and popup completion")
+        print(error.map { "FAIL: " + $0 } ?? "PASS: 5 parent breadcrumb / immediate file selection / folder open cycles, inactive favorite, missing releases, list scrolling, popup completion and Dock reopen")
         exit(error == nil ? 0 : 1)
     }
 }

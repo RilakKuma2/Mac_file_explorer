@@ -97,14 +97,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationDidBecomeActive(_ notification: Notification) {
         guard hasFinishedInitialLaunch else { return }
         DispatchQueue.main.async { [self] in
-            // Merely activating the application (for example by closing a
-            // settings panel or switching Spaces) must not restore, move, or
-            // steal focus for a browser window the user left minimized. A
-            // deliberate Dock reopen is handled by
-            // applicationShouldHandleReopen(_:hasVisibleWindows:) below.
-            let hasVisibleAuxiliaryWindow = settingsWindowController?.window?.isVisible == true
-            if windowControllers.isEmpty && !hasVisibleAuxiliaryWindow {
+            // Activation can finish without a key window. Repair only a lone
+            // browser here. Ordinary app switching must leave minimized windows
+            // alone and must not take focus from a sheet or settings panel.
+            guard NSApp.isActive, !NSApp.isHidden, NSApp.keyWindow == nil,
+                  NSApp.modalWindow == nil, settingsWindowController?.window?.isVisible != true else { return }
+            if windowControllers.isEmpty {
                 createWindow()
+            } else if windowControllers.count == 1, let window = windowControllers.first?.window,
+                      !window.isMiniaturized, window.attachedSheet == nil,
+                      !window.isVisible || window.isOnActiveSpace {
+                window.makeKeyAndOrderFront(nil)
             }
         }
     }
@@ -133,14 +136,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if let controller = windowControllers.last(where: { $0.window?.isVisible == true && $0.window?.isMiniaturized == false }) {
-            presentWindow(controller)
-        } else if let controller = windowControllers.last {
-            presentWindow(controller)
+        // AppKit's visible-window flag includes utility panels. Prefer a front
+        // browser on this Space, then an existing hidden/minimized browser.
+        let visible = sender.orderedWindows.filter {
+            $0 is ExplorerWindow && $0.isVisible && !$0.isMiniaturized
+        }
+        let target = visible.first(where: \.isOnActiveSpace) ?? visible.first
+        if let controller = windowControllers.first(where: { $0.window === target }) ?? windowControllers.last {
+            presentWindow(controller, reopening: true)
         } else {
             createWindow()
         }
-        return true
+        // We completed the reopen. A second, default AppKit pass can reorder
+        // the window again while the app is still becoming active.
+        return false
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -186,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.tabbingMode = .disallowed
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.minSize = NSSize(width: 320, height: 420)
         window.isRestorable = false
         window.isReleasedWhenClosed = false
@@ -211,31 +221,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return controller
     }
 
-    private func presentWindow(_ controller: NSWindowController) {
+    private func presentWindow(_ controller: NSWindowController, reopening: Bool = false) {
         guard let window = controller.window else { return }
-        NSApp.setActivationPolicy(.regular)
-        if NSApp.isActive {
-            window.collectionBehavior.remove(.canJoinAllSpaces)
-            window.collectionBehavior.insert(.moveToActiveSpace)
-        } else {
-            window.collectionBehavior.remove(.moveToActiveSpace)
-            window.collectionBehavior.insert(.canJoinAllSpaces)
-        }
-        if window.isMiniaturized {
-            window.deminiaturize(nil)
-        }
-        if NSApp.isHidden {
-            NSApp.unhideWithoutActivation()
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        if !NSApp.isActive {
+            NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
         }
         controller.showWindow(nil)
         window.makeKeyAndOrderFront(nil)
-        // Activate only the requested window, not every existing browser window.
-        NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
+        if reopening {
+            // A Dock request can arrive before activation finishes. Order just
+            // this window forward even when another application is still key.
+            window.orderFrontRegardless()
+            InputDiagnostics.log("Dock reopen active=\(NSApp.isActive) key=\(window.isKeyWindow) visible=\(window.isVisible) minimized=\(window.isMiniaturized)")
+        }
     }
 
     private func presentInitialWindowIfNeeded(_ controller: NSWindowController) {
-        guard let window = controller.window,
-              !window.isVisible,
+        guard windowControllers.contains(where: { $0 === controller }),
+              let window = controller.window, !window.isVisible,
               !window.isMiniaturized else { return }
         presentWindow(controller)
     }
